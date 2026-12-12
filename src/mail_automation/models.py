@@ -67,7 +67,11 @@ class Recipient:
     opted_in_at: str | None = None
     subject: str | None = None
     body: str | None = None
+    html_body: str | None = None
+    cc: str | None = None
+    bcc: str | None = None
     attachments: tuple[str, ...] = ()
+    inline_images: tuple[str, ...] = ()
     attributes: dict[str, Any] = field(default_factory=dict)
 
 
@@ -96,6 +100,7 @@ class Campaign:
     created_at: str
     status: CampaignStatus
     attachments: tuple[str, ...] = ()
+    inline_images: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +122,10 @@ class DeliveryRecord:
     last_error: str | None
     sent_at: str | None
     draft_message_id: str | None = None
+    html_body: str | None = None
+    cc: str | None = None
+    bcc: str | None = None
+    inline_images: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
     transactional INTEGER NOT NULL DEFAULT 0,
     approved_by TEXT,
     attachments_json TEXT NOT NULL DEFAULT '[]',
+    inline_images_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'draft'
 );
@@ -42,7 +43,11 @@ CREATE TABLE IF NOT EXISTS deliveries (
     opted_in_at TEXT,
     subject TEXT,
     body TEXT,
+    html_body TEXT,
+    cc TEXT,
+    bcc TEXT,
     attachments_json TEXT NOT NULL DEFAULT '[]',
+    inline_images_json TEXT NOT NULL DEFAULT '[]',
     attributes_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -92,9 +97,14 @@ class MailDatabase:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
             self._ensure_column(conn, "campaigns", "attachments_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "campaigns", "inline_images_json", "TEXT NOT NULL DEFAULT '[]'")
             self._ensure_column(conn, "deliveries", "subject", "TEXT")
             self._ensure_column(conn, "deliveries", "body", "TEXT")
+            self._ensure_column(conn, "deliveries", "html_body", "TEXT")
+            self._ensure_column(conn, "deliveries", "cc", "TEXT")
+            self._ensure_column(conn, "deliveries", "bcc", "TEXT")
             self._ensure_column(conn, "deliveries", "attachments_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "deliveries", "inline_images_json", "TEXT NOT NULL DEFAULT '[]'")
             self._ensure_column(conn, "deliveries", "draft_message_id", "TEXT")
 
     @staticmethod
@@ -119,6 +129,7 @@ class MailDatabase:
         transactional: bool = False,
         approved_by: str | None = None,
         attachments: tuple[str, ...] = (),
+        inline_images: tuple[str, ...] = (),
     ) -> Campaign:
         """Insert a new campaign record."""
         created_at = utc_now_iso()
@@ -128,8 +139,8 @@ class MailDatabase:
                 INSERT INTO campaigns (
                     id, name, subject_template, html_template_path,
                     text_template_path, transactional, approved_by, attachments_json,
-                    created_at, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
+                    inline_images_json, created_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
                 """,
                 (
                     campaign_id,
@@ -140,6 +151,7 @@ class MailDatabase:
                     1 if transactional else 0,
                     approved_by,
                     json.dumps(list(attachments)),
+                    json.dumps(list(inline_images)),
                     created_at,
                 ),
             )
@@ -154,6 +166,7 @@ class MailDatabase:
             created_at=created_at,
             status="draft",
             attachments=attachments,
+            inline_images=inline_images,
         )
 
     def get_campaign(self, campaign_id: str) -> Campaign | None:
@@ -193,7 +206,11 @@ class MailDatabase:
                 r.opted_in_at,
                 r.subject,
                 r.body,
+                r.html_body,
+                r.cc,
+                r.bcc,
                 json.dumps(list(r.attachments)),
+                json.dumps(list(r.inline_images)),
                 json.dumps(r.attributes, sort_keys=True),
             )
             for r in recipients
@@ -206,8 +223,9 @@ class MailDatabase:
                 """
                 INSERT OR IGNORE INTO deliveries (
                     campaign_id, email, name, consent_source, opted_in_at,
-                    subject, body, attachments_json, attributes_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    subject, body, html_body, cc, bcc,
+                    attachments_json, inline_images_json, attributes_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -460,10 +478,16 @@ class MailDatabase:
             created_at=row["created_at"],
             status=row["status"],
             attachments=tuple(json.loads(row["attachments_json"] or "[]")),
+            inline_images=tuple(
+                json.loads(row["inline_images_json"] or "[]")
+                if "inline_images_json" in row.keys()
+                else []
+            ),
         )
 
     @staticmethod
     def _row_to_delivery(row: sqlite3.Row) -> DeliveryRecord:
+        keys = row.keys()
         return DeliveryRecord(
             id=row["id"],
             campaign_id=row["campaign_id"],
@@ -473,11 +497,19 @@ class MailDatabase:
             opted_in_at=row["opted_in_at"],
             subject=row["subject"],
             body=row["body"],
+            html_body=row["html_body"] if "html_body" in keys else None,
+            cc=row["cc"] if "cc" in keys else None,
+            bcc=row["bcc"] if "bcc" in keys else None,
             attachments=tuple(json.loads(row["attachments_json"] or "[]")),
+            inline_images=tuple(
+                json.loads(row["inline_images_json"] or "[]")
+                if "inline_images_json" in keys
+                else []
+            ),
             attributes=json.loads(row["attributes_json"] or "{}"),
             status=row["status"],
             attempts=int(row["attempts"]),
             last_error=row["last_error"],
             sent_at=row["sent_at"],
-            draft_message_id=row["draft_message_id"] if "draft_message_id" in row.keys() else None,
+            draft_message_id=row["draft_message_id"] if "draft_message_id" in keys else None,
         )

@@ -122,3 +122,55 @@ def test_imap_delete_matching_drafts_handles_folded_rfc2047_subject(monkeypatch)
     assert deleted == 1
     fake_client.store.assert_called_once_with("1", "+FLAGS", "(\\Deleted)")
     fake_client.expunge.assert_called_once()
+
+
+def test_imap_list_fetch_and_delete_server_drafts_by_uid(monkeypatch) -> None:
+    fake_client = MagicMock()
+    fake_client.list.return_value = (
+        "OK",
+        [b'(\\HasNoChildren \\Drafts) "/" "[Gmail]/Drafts"'],
+    )
+    fake_client.select.return_value = ("OK", [b"2"])
+
+    raw_msg = (
+        b"From: me@gmail.com\r\n"
+        b"To: hr@company.com\r\n"
+        b"Subject: Manual Draft\r\n"
+        b"Message-ID: <manual-1@gmail.com>\r\n"
+        b"Date: Sat, 12 Dec 2026 22:00:00 +0530\r\n\r\n"
+        b"Written in Gmail web UI.\r\n"
+    )
+
+    def fake_uid(cmd, *args):
+        if cmd == "search":
+            return ("OK", [b"101 102"])
+        if cmd == "fetch" and "HEADER.FIELDS" in args[1]:
+            return (
+                "OK",
+                [
+                    (b"1 (UID 101 BODY[HEADER.FIELDS (MESSAGE-ID TO CC SUBJECT DATE)] {120}", raw_msg),
+                    b")",
+                ],
+            )
+        if cmd == "fetch" and args[1] == "(BODY.PEEK[])":
+            return ("OK", [(b"1 (UID 101 BODY[] {150}", raw_msg), b")"])
+        if cmd == "store":
+            return ("OK", [b""])
+        return ("NO", [])
+
+    fake_client.uid.side_effect = fake_uid
+    monkeypatch.setattr("imaplib.IMAP4_SSL", lambda host, port, timeout: fake_client)
+
+    cfg = ImapConfig(host="imap.gmail.com", port=993, username="me@gmail.com", password="pw")
+    with ImapDraftTransport(cfg) as transport:
+        listed = transport.list_server_drafts()
+        assert len(listed) == 1
+        assert listed[0].uid == "101"
+        assert listed[0].subject == "Manual Draft"
+
+        fetched = transport.fetch_raw_drafts(["101"])
+        assert fetched == [("101", raw_msg)]
+
+        deleted = transport.delete_drafts_by_uid(["101"])
+        assert deleted == 1
+        fake_client.expunge.assert_called_once()

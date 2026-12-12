@@ -1,12 +1,13 @@
-# mailauto — Python Bulk Email Sender CLI
+# mailauto — Universal Python Email CLI
 
-A Python CLI for sending tailored emails from a CSV file (such as job applications with a shared resume) or opt-in bulk campaigns over **Standard SMTP**, backed by **SQLite** tracking and suppression management.
+A Python CLI for sending tailored emails, rich HTML/text messages with CC/BCC & attachments, managing multiple email accounts/providers, and creating or sending mailbox drafts over **Standard SMTP & IMAP**.
 
 ## Features
-- **One-Command CSV Sending (`send-csv`)**: Read `mail id`, `Subject`, and `body` directly from a CSV file and attach the same resume/file across all emails (`--resume path/to/resume.pdf` or `--attach path/to/file.pdf`), or mix in per-row `attachment` paths.
-- **Recipient Hygiene**: Validates email syntax (plus optional `--check-mx`), normalizes & deduplicates addresses, checks attachment files exist before sending, and filters against the SQLite suppression list.
-- **Template Preview & Compliance**: Supports both direct per-row CSV messages (`send-csv`) and shared Jinja2 HTML/text templates (`import-list` / `preview` / `send`) with `List-Unsubscribe` enforcement for marketing campaigns.
-- **Rate-Limited & Resumable Batching**: Sends over reused SMTP connections with configurable `--batch-size`, `--batch-delay`, `--email-delay`, transient 4xx retries, `--dry-run`, and a failure-rate circuit breaker.
+- **Multiple Providers & Account Profiles**: Built-in presets for **Gmail**, **Outlook/Office365**, **Yahoo**, **Zoho**, **iCloud**, and custom SMTP/IMAP domains (`mailauto account add/list/use/remove`, `--profile <name>`).
+- **One-Command CSV Sending & Drafts (`send-csv`, `drafts-csv`)**: Read `mail id`/`email`, `Subject`, `body`, `html_body`, `cc`, `bcc`, `attachment`, and `inline` columns from CSV/JSON and attach a shared file (`--resume path/to/resume.pdf` or `--attach`).
+- **Ad-Hoc CLI Sending (`quick-send`)**: Send or draft a single email directly from the terminal without creating a CSV (`--to`, `--cc`, `--bcc`, `--subject`, `--body`/`--html`/`--text`, `--attach`, `--inline`, `--draft`).
+- **Send ANY Server Drafts (`drafts list`, `drafts send`)**: List and send drafts directly from your Gmail/Outlook/Yahoo Drafts folder (even drafts created manually in webmail), and send CLI-tracked drafts via `mailauto send-drafts`.
+- **Fast & Reliable**: Persistent batch SMTP connections, attachment byte caching, `--fast` mode, live progress bar, SQLite tracking, suppression lists, and a failure-rate circuit breaker.
 
 ## Setup
 
@@ -14,65 +15,62 @@ A Python CLI for sending tailored emails from a CSV file (such as job applicatio
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
-mailauto init --write-env
 
-# Optional: install global launchers into ~/.local/bin (Git Bash, PowerShell, CMD)
+# Install global bash/PowerShell/CMD launchers into ~/.local/bin
 powershell -ExecutionPolicy Bypass -File .\scripts\install-global.ps1
 ```
 
-Edit `.env` with your SMTP server details (e.g. Gmail App Password, Outlook, or custom SMTP) and sender identity. When running `mailauto` from another folder, it checks `./.env` first, then `~/.mailauto/.env`, then this repository's `.env`.
+### Add Multiple Email Accounts (Recommended)
 
-## Workflow 1: Job Applications / Tailored CSV + Same Resume (`send-csv`)
+```powershell
+# Auto-detects Gmail, Outlook, Yahoo, Zoho, or iCloud SMTP/IMAP settings
+mailauto account add personal --email you@gmail.com --from-name "Your Name" --default
+mailauto account add work --email you@outlook.com --provider outlook --from-name "Your Name"
+mailauto account list
+mailauto account use work
+```
 
-Prepare a CSV like [examples/job_applications.csv](examples/job_applications.csv) with `mail id`, `Subject`, and `body` columns:
+Or use a `.env` file (`mailauto init --write-env`).
 
-1. **Dry-run & preview first** (no emails sent):
-   ```powershell
-   mailauto send-csv examples/job_applications.csv --resume path/to/resume.pdf --dry-run
-   ```
+## Common Workflows
 
-2. **Create Gmail/IMAP Drafts instead of sending immediately** (`drafts-csv` or `--draft`):
-   ```powershell
-   mailauto drafts-csv examples/job_applications.csv --resume path/to/resume.pdf
-   ```
-   Later, send those drafts directly from the terminal (and clean them from Gmail Drafts):
-   ```powershell
-   mailauto send-drafts
-   ```
+### 1. Job Applications / Tailored CSV + Same Resume
+```powershell
+mailauto drafts-csv examples/job_applications.csv --resume path/to/resume.pdf
+mailauto send-drafts --fast
 
-3. **Or send directly with rate limiting** (prompts for confirmation unless `--yes` is passed):
-   ```powershell
-   mailauto send-csv examples/job_applications.csv --resume path/to/resume.pdf
-   ```
+# Or send directly without creating drafts first:
+mailauto send-csv examples/job_applications.csv --resume path/to/resume.pdf --fast
+```
 
-4. **Check sent/drafted/failed logs**:
-   ```powershell
-   mailauto status
-   ```
+### 2. Quick Single Email Without a CSV
+```powershell
+mailauto quick-send --to hr@company.com --cc lead@company.com `
+  --subject "Hello" --body "Please see attached." --attach resume.pdf
 
-## Workflow 2: Shared Jinja2 Templates + Opt-In Newsletter List
+# Or save as a draft with an HTML file & inline image:
+mailauto quick-send --to user@example.com --subject "Update" `
+  --html newsletter.html --inline logo.png --draft --profile work
+```
 
-1. **Import & validate recipients**:
-   ```powershell
-   mailauto import-list examples/recipients.csv `
-     --campaign launch-2026-12 `
-     --name "December Update" `
-     --subject "Monthly Update for {{ name or 'Subscriber' }}" `
-     --html examples/campaign.html `
-     --text examples/campaign.txt `
-     --approved-by "marketing-lead"
-   ```
-2. **Preview & test-send**:
-   ```powershell
-   mailauto preview --campaign launch-2026-12
-   mailauto test-send --campaign launch-2026-12 --to you@example.com
-   ```
-3. **Send in batches & manage suppressions**:
-   ```powershell
-   mailauto send --campaign launch-2026-12 --dry-run
-   mailauto send --campaign launch-2026-12 --batch-size 50 --batch-delay 2
-   mailauto suppress add bounced@example.com --reason bounced
-   ```
+### 3. List & Send ANY Drafts in Your Mailbox (Even Created in Webmail)
+```powershell
+mailauto drafts list
+mailauto drafts send --uid 101 --uid 102
+mailauto drafts send --all --fast
+```
+
+### 4. Shared Jinja2 Templates + Opt-In Newsletter List
+```powershell
+mailauto import-list examples/recipients.csv `
+  --campaign launch-2026-12 `
+  --subject "Monthly Update for {{ name or 'Subscriber' }}" `
+  --html examples/campaign.html --text examples/campaign.txt
+
+mailauto preview --campaign launch-2026-12
+mailauto send --campaign launch-2026-12 --batch-size 50 --batch-delay 1
+mailauto suppress add bounced@example.com --reason bounced
+```
 
 ## Running Tests
 

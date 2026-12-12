@@ -112,14 +112,16 @@ def render_campaign_message(
     effective_text_tpl = text_template
 
     if effective_html_tpl is None and effective_text_tpl is None:
+        if recipient.html_body:
+            effective_html_tpl = recipient.html_body
         if recipient.body:
-            if _HTML_LIKE_RE.search(recipient.body):
+            if effective_html_tpl is None and _HTML_LIKE_RE.search(recipient.body):
                 effective_html_tpl = recipient.body
             else:
                 effective_text_tpl = recipient.body
-        else:
+        if effective_html_tpl is None and effective_text_tpl is None:
             raise CampaignTemplateError(
-                "No body provided: supply --html/--text templates or a 'body' column in the CSV."
+                "No body provided: supply --html/--text templates or a 'body'/'html_body' column in the CSV."
             )
 
     effective_subject_tpl = recipient.subject if recipient.subject else subject_template

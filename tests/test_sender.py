@@ -336,3 +336,81 @@ def test_attachment_cache_reads_file_once(tmp_path: Path, monkeypatch) -> None:
         )
 
     assert read_calls == 1
+
+
+def test_build_mime_with_cc_bcc_and_inline_image(tmp_path: Path) -> None:
+    from mail_automation.smtp_client import build_mime_message
+    from mail_automation.templates import RenderedMessage
+
+    logo = tmp_path / "logo.png"
+    logo.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    msg = build_mime_message(
+        sender=SenderIdentity("Pratik", "p@example.com"),
+        recipient=Recipient(
+            email="to@example.com",
+            cc="cc@example.com",
+            bcc="bcc@example.com",
+        ),
+        rendered=RenderedMessage(
+            subject="Rich Mail",
+            text_body="Hello",
+            html_body='<p>Hello <img src="cid:logo.png"></p>',
+            unsubscribe_url=None,
+            unsubscribe_email=None,
+        ),
+        inline_images=[logo],
+    )
+    assert msg["Cc"] == "cc@example.com"
+    assert msg["Bcc"] == "bcc@example.com"
+    related_parts = [p for p in msg.walk() if p.get_content_disposition() == "inline"]
+    assert len(related_parts) == 1
+    assert related_parts[0]["Content-ID"] == "<logo.png>"
+
+
+def test_send_quick_email_and_server_drafts(tmp_path: Path) -> None:
+    from mail_automation.sender import send_quick_email, send_server_drafts
+
+    FakeTransport.sessions_opened = 0
+    FakeTransport.sent_messages = []
+    cfg = _config(tmp_path)
+    att = tmp_path / "doc.txt"
+    att.write_text("attachment", encoding="utf-8")
+
+    msg = send_quick_email(
+        config=cfg,
+        to_email="a@example.com, b@example.com",
+        cc="c@example.com",
+        subject="Quick Note",
+        body="Hello!",
+        attachments=[att],
+        transport_factory=lambda s: FakeTransport(s),
+    )
+    assert msg["To"] == "a@example.com, b@example.com"
+    assert msg["Cc"] == "c@example.com"
+    assert len(FakeTransport.sent_messages) == 1
+
+    raw_draft = msg.as_bytes()
+    deleted_uids: list[str] = []
+
+    class FakeServerDraftsImap(FakeTransport):
+        def fetch_raw_drafts(self, uids=None):
+            return [("55", raw_draft)]
+
+        def delete_drafts_by_uid(self, uids):
+            deleted_uids.extend(uids)
+            return len(uids)
+
+    FakeTransport.sent_messages = []
+    sent_cnt, err_cnt, errs = send_server_drafts(
+        config=cfg,
+        uids=["55"],
+        transport_factory=lambda s: FakeTransport(s),
+        draft_transport_factory=lambda i: FakeServerDraftsImap(cfg.smtp),
+        sleep_fn=lambda _: None,
+    )
+    assert sent_cnt == 1
+    assert err_cnt == 0
+    assert errs == []
+    assert deleted_uids == ["55"]
+    assert len(FakeTransport.sent_messages) == 1

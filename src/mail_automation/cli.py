@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -15,16 +16,39 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from rich.table import Table
 
 from mail_automation import __version__
+from mail_automation.accounts import (
+    AccountStoreError,
+    build_account_profile,
+    list_accounts,
+    remove_account,
+    set_default_account,
+    upsert_account,
+)
 from mail_automation.config import ConfigError, load_config
 from mail_automation.db import MailDatabase
-from mail_automation.models import AppConfig, ImportReport, Recipient, SendSummary, SuppressionReason
+from mail_automation.imap_client import ImapDraftTransport
+from mail_automation.models import (
+    AppConfig,
+    ImportReport,
+    Recipient,
+    SecurityMode,
+    SendSummary,
+    SuppressionReason,
+)
 from mail_automation.recipients import (
     RecipientImportError,
     export_recipients,
     load_recipients,
     normalize_email,
+    parse_recipient_emails,
 )
-from mail_automation.sender import CampaignSendError, run_campaign_send, send_test_email
+from mail_automation.sender import (
+    CampaignSendError,
+    run_campaign_send,
+    send_quick_email,
+    send_server_drafts,
+    send_test_email,
+)
 from mail_automation.templates import (
     CampaignTemplateError,
     load_template_text,
@@ -41,7 +65,19 @@ suppress_app = typer.Typer(
     help="Manage unsubscribed, bounced, and complained email addresses.",
     no_args_is_help=True,
 )
+account_app = typer.Typer(
+    name="account",
+    help="Manage multiple email accounts/providers (Gmail, Outlook, Yahoo, Zoho, custom).",
+    no_args_is_help=True,
+)
+drafts_app = typer.Typer(
+    name="drafts",
+    help="List and send ANY drafts stored in your mail server's Drafts folder.",
+    no_args_is_help=True,
+)
 app.add_typer(suppress_app, name="suppress")
+app.add_typer(account_app, name="account")
+app.add_typer(drafts_app, name="drafts")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -51,6 +87,7 @@ def _load_app_config(
     *,
     env_file: Path | None = None,
     db_path: Path | None = None,
+    profile: str | None = None,
     require_smtp: bool = False,
     require_imap: bool = False,
     require_sender: bool = False,
@@ -59,6 +96,7 @@ def _load_app_config(
         return load_config(
             env_file=env_file,
             db_path_override=db_path,
+            profile=profile,
             require_smtp=require_smtp,
             require_imap=require_imap,
             require_sender=require_sender,
@@ -230,6 +268,9 @@ def import_list(
     attach: Optional[list[Path]] = typer.Option(
         None, "--attach", "-a", help="Campaign-wide attachment file path (repeatable)."
     ),
+    inline: Optional[list[Path]] = typer.Option(
+        None, "--inline", help="Inline image file path for HTML cid:<filename> (repeatable)."
+    ),
     out: Optional[Path] = typer.Option(
         None, "--out", help="Optional path to export cleaned/deduplicated recipients (.csv/.json)."
     ),
@@ -288,7 +329,7 @@ def import_list(
             if text is not None and not text.exists():
                 err_console.print(f"[red]Text template not found:[/red] {text}")
                 raise typer.Exit(code=1)
-            for att_path in attach or []:
+            for att_path in (*(attach or []), *(inline or [])):
                 if not att_path.is_file():
                     err_console.print(f"[red]Attachment file not found:[/red] {att_path}")
                     raise typer.Exit(code=1)
@@ -302,6 +343,7 @@ def import_list(
                 transactional=transactional,
                 approved_by=approved_by,
                 attachments=tuple(str(p) for p in (attach or [])),
+                inline_images=tuple(str(p) for p in (inline or [])),
             )
             console.print(f"[green]Created campaign:[/green] {campaign}")
 
@@ -324,11 +366,14 @@ def preview(
         None, "--attach", "-a", help="Attachment file path (repeatable)."
     ),
     transactional: bool = typer.Option(False, "--transactional", help="Transactional mode."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
     db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
 ) -> None:
     """Preview rendered email content, compliance checks, and recipient count."""
-    config = _load_app_config(env_file=env_file, db_path=db_path, require_sender=True)
+    config = _load_app_config(
+        env_file=env_file, db_path=db_path, profile=profile, require_sender=True
+    )
     db = _open_db(config)
 
     sample_recipient = Recipient(
@@ -432,12 +477,17 @@ def test_send(
     ),
     transactional: bool = typer.Option(False, "--transactional", help="Transactional mode."),
     no_prefix: bool = typer.Option(False, "--no-prefix", help="Omit [TEST] subject prefix."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
     db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
 ) -> None:
     """Send a single test message via SMTP before running a bulk send."""
     config = _load_app_config(
-        env_file=env_file, db_path=db_path, require_smtp=True, require_sender=True
+        env_file=env_file,
+        db_path=db_path,
+        profile=profile,
+        require_smtp=True,
+        require_sender=True,
     )
 
     sample_subject: str | None = None
@@ -521,7 +571,11 @@ def send(
     attach: Optional[list[Path]] = typer.Option(
         None, "--attach", "-a", help="Additional attachment file path (repeatable)."
     ),
+    inline: Optional[list[Path]] = typer.Option(
+        None, "--inline", help="Inline image file path for HTML cid:<filename> (repeatable)."
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
     db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
 ) -> None:
@@ -529,6 +583,7 @@ def send(
     config = _load_app_config(
         env_file=env_file,
         db_path=db_path,
+        profile=profile,
         require_smtp=not dry_run and not draft,
         require_imap=not dry_run and draft,
         require_sender=True,
@@ -575,6 +630,7 @@ def send(
             dry_run=dry_run,
             draft_mode=draft,
             extra_attachments=attach or (),
+            extra_inline_images=inline or (),
         )
     except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
         err_console.print(f"[red]Operation failed:[/red] {exc}")
@@ -587,6 +643,7 @@ def _execute_csv_workflow(
     *,
     file: Path,
     attach: Optional[list[Path]],
+    inline: Optional[list[Path]],
     campaign: Optional[str],
     batch_size: int,
     batch_delay: float,
@@ -597,19 +654,21 @@ def _execute_csv_workflow(
     dry_run: bool,
     draft_mode: bool,
     yes: bool,
+    profile: Optional[str],
     db_path: Optional[Path],
     env_file: Optional[Path],
 ) -> None:
     config = _load_app_config(
         env_file=env_file,
         db_path=db_path,
+        profile=profile,
         require_smtp=not dry_run and not draft_mode,
         require_imap=not dry_run and draft_mode,
         require_sender=True,
     )
     db = _open_db(config)
 
-    for att_path in attach or []:
+    for att_path in (*(attach or []), *(inline or [])):
         if not att_path.is_file():
             err_console.print(f"[red]Attachment file not found:[/red] {att_path}")
             raise typer.Exit(code=1)
@@ -627,11 +686,11 @@ def _execute_csv_workflow(
         raise typer.Exit(code=1)
 
     missing_fields = [
-        r.email for r in report.valid if not r.subject or not r.body
+        r.email for r in report.valid if not r.subject or not (r.body or r.html_body)
     ]
     if missing_fields:
         err_console.print(
-            "[red]Every row must have both Subject and body populated. "
+            "[red]Every row must have both Subject and body/html_body populated. "
             f"Missing on: {', '.join(missing_fields[:5])}[/red]"
         )
         raise typer.Exit(code=1)
@@ -696,6 +755,7 @@ def _execute_csv_workflow(
             subject_template="",
             transactional=True,
             attachments=tuple(str(p) for p in (attach or [])),
+            inline_images=tuple(str(p) for p in (inline or [])),
         )
     db.add_recipients(campaign_id, report.valid)
 
@@ -715,6 +775,7 @@ def _execute_csv_workflow(
             dry_run=False,
             draft_mode=draft_mode,
             extra_attachments=attach or (),
+            extra_inline_images=inline or (),
         )
     except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
         err_console.print(f"[red]Operation failed:[/red] {exc}")
@@ -755,6 +816,7 @@ def send_drafts(
         False, "--dry-run", help="Preview drafted messages without sending."
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
     db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
 ) -> None:
@@ -762,6 +824,7 @@ def send_drafts(
     config = _load_app_config(
         env_file=env_file,
         db_path=db_path,
+        profile=profile,
         require_smtp=not dry_run,
         require_sender=True,
     )
@@ -830,6 +893,9 @@ def send_csv(
         "-a",
         help="Shared attachment (e.g. resume.pdf) to include with every email.",
     ),
+    inline: Optional[list[Path]] = typer.Option(
+        None, "--inline", help="Inline image file path for HTML cid:<filename> (repeatable)."
+    ),
     campaign: Optional[str] = typer.Option(
         None, "--campaign", "-c", help="Optional campaign ID (auto-generated if omitted)."
     ),
@@ -855,6 +921,7 @@ def send_csv(
         False, "--draft", "--drafts", help="Save to IMAP Drafts instead of sending."
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
     db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
 ) -> None:
@@ -862,6 +929,7 @@ def send_csv(
     _execute_csv_workflow(
         file=file,
         attach=attach,
+        inline=inline,
         campaign=campaign,
         batch_size=batch_size,
         batch_delay=0.0 if fast else batch_delay,
@@ -872,6 +940,7 @@ def send_csv(
         dry_run=dry_run,
         draft_mode=draft,
         yes=yes,
+        profile=profile,
         db_path=db_path,
         env_file=env_file,
     )
@@ -888,6 +957,9 @@ def drafts_csv(
         "--resume",
         "-a",
         help="Shared attachment (e.g. resume.pdf) to include in every draft.",
+    ),
+    inline: Optional[list[Path]] = typer.Option(
+        None, "--inline", help="Inline image file path for HTML cid:<filename> (repeatable)."
     ),
     campaign: Optional[str] = typer.Option(
         None, "--campaign", "-c", help="Optional campaign ID (auto-generated if omitted)."
@@ -911,6 +983,7 @@ def drafts_csv(
         False, "--dry-run", help="Validate, preview, and test rendering without creating drafts."
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
     db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
 ) -> None:
@@ -918,6 +991,7 @@ def drafts_csv(
     _execute_csv_workflow(
         file=file,
         attach=attach,
+        inline=inline,
         campaign=campaign,
         batch_size=batch_size,
         batch_delay=0.0 if fast else batch_delay,
@@ -928,6 +1002,7 @@ def drafts_csv(
         dry_run=dry_run,
         draft_mode=True,
         yes=yes,
+        profile=profile,
         db_path=db_path,
         env_file=env_file,
     )
@@ -1114,3 +1189,317 @@ def suppress_import_file(
 
     count = db.add_suppressions_bulk(entries)
     console.print(f"[green]Imported {count} suppression records.[/green]")
+
+
+@app.command("quick-send")
+def quick_send(
+    to: list[str] = typer.Option(..., "--to", "-t", help="Recipient email(s) (repeatable or comma-separated)."),
+    subject: str = typer.Option(..., "--subject", "-s", help="Email subject."),
+    body: Optional[str] = typer.Option(
+        None, "--body", "-b", help="Plain-text body (or '-' to read from stdin)."
+    ),
+    text: Optional[Path] = typer.Option(None, "--text", help="Path to plain-text body file."),
+    html: Optional[Path] = typer.Option(None, "--html", help="Path to HTML body file."),
+    cc: Optional[list[str]] = typer.Option(None, "--cc", help="CC recipient email(s)."),
+    bcc: Optional[list[str]] = typer.Option(None, "--bcc", help="BCC recipient email(s)."),
+    attach: Optional[list[Path]] = typer.Option(
+        None, "--attach", "--resume", "-a", help="Attachment file path (repeatable)."
+    ),
+    inline: Optional[list[Path]] = typer.Option(
+        None, "--inline", help="Inline image file path for HTML cid:<filename> (repeatable)."
+    ),
+    draft: bool = typer.Option(False, "--draft", "--drafts", help="Save to IMAP Drafts instead of sending."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Validate & preview without sending."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Send (or save as draft) an ad-hoc email directly from the CLI without a CSV."""
+    config = _load_app_config(
+        env_file=env_file,
+        db_path=db_path,
+        profile=profile,
+        require_smtp=not dry_run and not draft,
+        require_imap=not dry_run and draft,
+        require_sender=True,
+    )
+
+    to_parsed = parse_recipient_emails(",".join(to))
+    if not to_parsed:
+        err_console.print("[red]Invalid --to email address(es).[/red]")
+        raise typer.Exit(code=1)
+    to_header = ", ".join(to_parsed)
+
+    cc_header: str | None = None
+    if cc:
+        cc_parsed = parse_recipient_emails(",".join(cc))
+        if not cc_parsed:
+            err_console.print("[red]Invalid --cc email address(es).[/red]")
+            raise typer.Exit(code=1)
+        cc_header = ", ".join(cc_parsed)
+
+    bcc_header: str | None = None
+    if bcc:
+        bcc_parsed = parse_recipient_emails(",".join(bcc))
+        if not bcc_parsed:
+            err_console.print("[red]Invalid --bcc email address(es).[/red]")
+            raise typer.Exit(code=1)
+        bcc_header = ", ".join(bcc_parsed)
+
+    text_content = body
+    if text_content == "-":
+        text_content = sys.stdin.read()
+    elif text is not None:
+        text_content = load_template_text(text, "text")
+    html_content = load_template_text(html, "HTML") if html is not None else None
+
+    if not text_content and not html_content:
+        err_console.print("[red]Provide --body, --text, or --html.[/red]")
+        raise typer.Exit(code=1)
+
+    for att_path in (*(attach or []), *(inline or [])):
+        if not att_path.is_file():
+            err_console.print(f"[red]File not found:[/red] {att_path}")
+            raise typer.Exit(code=1)
+
+    if not dry_run and not yes:
+        verb = "Save draft" if draft else "Send email"
+        confirmed = typer.confirm(
+            f"{verb} from {config.sender.from_email} to {to_header} ({subject})?"
+        )
+        if not confirmed:
+            console.print("[yellow]Cancelled.[/yellow]")
+            raise typer.Exit(code=0)
+
+    try:
+        msg = send_quick_email(
+            config=config,
+            to_email=to_header,
+            subject=subject,
+            body=text_content,
+            html_body=html_content,
+            cc=cc_header,
+            bcc=bcc_header,
+            attachments=attach or (),
+            inline_images=inline or (),
+            draft_mode=draft,
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        err_console.print(f"[red]Quick send failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if dry_run:
+        console.print(
+            Panel(
+                f"[bold]From:[/bold] {msg['From']}\n"
+                f"[bold]To:[/bold] {msg['To']}\n"
+                f"[bold]Cc:[/bold] {msg.get('Cc') or 'None'}\n"
+                f"[bold]Bcc:[/bold] {msg.get('Bcc') or 'None'}\n"
+                f"[bold]Subject:[/bold] {msg['Subject']}\n"
+                f"[bold]Attachments:[/bold] {len(list(msg.iter_attachments()))}",
+                title="Quick-Send Dry Run",
+                border_style="cyan",
+            )
+        )
+    elif draft:
+        console.print(f"[green]Saved draft for[/green] {to_header}")
+    else:
+        console.print(f"[green]Sent email to[/green] {to_header}")
+
+
+@account_app.command("add")
+def account_add(
+    name: str = typer.Argument(..., help="Short profile name (e.g. gmail, outlook, work)."),
+    email: str = typer.Option(..., "--email", "-e", help="Sender email address."),
+    password: str = typer.Option(
+        ..., "--password", "-w", prompt=True, hide_input=True, help="SMTP/IMAP password or app password."
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        help="Provider preset: gmail, outlook, yahoo, zoho, icloud, or custom (auto-detected if omitted).",
+    ),
+    from_name: Optional[str] = typer.Option(None, "--from-name", help="Display name."),
+    username: Optional[str] = typer.Option(None, "--username", help="Login username if different from email."),
+    smtp_host: Optional[str] = typer.Option(None, "--smtp-host", help="Custom SMTP host."),
+    smtp_port: Optional[int] = typer.Option(None, "--smtp-port", help="Custom SMTP port."),
+    smtp_security: Optional[SecurityMode] = typer.Option(
+        None, "--smtp-security", help="starttls, ssl, or none."
+    ),
+    imap_host: Optional[str] = typer.Option(None, "--imap-host", help="Custom IMAP host."),
+    imap_port: Optional[int] = typer.Option(None, "--imap-port", help="Custom IMAP port."),
+    drafts_mailbox: Optional[str] = typer.Option(
+        None, "--drafts-mailbox", help="Override Drafts folder name."
+    ),
+    reply_to: Optional[str] = typer.Option(None, "--reply-to", help="Reply-To address."),
+    default: bool = typer.Option(False, "--default", help="Set as active default account."),
+) -> None:
+    """Save an email account profile (Gmail, Outlook, Yahoo, Zoho, iCloud, or custom)."""
+    try:
+        profile_obj = build_account_profile(
+            name=name,
+            email=email,
+            password=password,
+            provider=provider,
+            from_name=from_name,
+            username=username,
+            smtp_host=smtp_host,
+            smtp_port=smtp_port,
+            smtp_security=smtp_security,
+            imap_host=imap_host,
+            imap_port=imap_port,
+            drafts_mailbox=drafts_mailbox,
+            reply_to=reply_to,
+        )
+        upsert_account(profile_obj, set_default=default)
+    except (AccountStoreError, ValueError) as exc:
+        err_console.print(f"[red]Failed to add account:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Saved profile '{profile_obj.name}'[/green] "
+        f"({profile_obj.email}, provider={profile_obj.provider}, smtp={profile_obj.smtp_host}:{profile_obj.smtp_port})"
+    )
+
+
+@account_app.command("list")
+def account_list() -> None:
+    """List saved email account profiles."""
+    default_name, profiles = list_accounts()
+    if not profiles:
+        console.print("[yellow]No saved account profiles. Add one with 'mailauto account add'.[/yellow]")
+        return
+
+    table = Table(title="Saved Email Accounts")
+    table.add_column("Profile", style="cyan")
+    table.add_column("Default")
+    table.add_column("Email")
+    table.add_column("Provider")
+    table.add_column("SMTP")
+    table.add_column("IMAP")
+    for acct in profiles:
+        table.add_row(
+            acct.name,
+            "*" if acct.name == default_name else "",
+            acct.email,
+            acct.provider,
+            f"{acct.smtp_host}:{acct.smtp_port} ({acct.smtp_security})",
+            f"{acct.imap_host}:{acct.imap_port}",
+        )
+    console.print(table)
+
+
+@account_app.command("use")
+def account_use(
+    name: str = typer.Argument(..., help="Profile name to make default."),
+) -> None:
+    """Switch the active default email account profile."""
+    try:
+        set_default_account(name)
+    except AccountStoreError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]Active default account set to[/green] {name}")
+
+
+@account_app.command("remove")
+def account_remove(
+    name: str = typer.Argument(..., help="Profile name to delete."),
+) -> None:
+    """Delete a saved email account profile."""
+    if remove_account(name):
+        console.print(f"[green]Removed account profile[/green] {name}")
+    else:
+        console.print(f"[yellow]Account profile not found:[/yellow] {name}")
+
+
+@drafts_app.command("list")
+def drafts_list(
+    limit: int = typer.Option(30, "--limit", "-n", help="Maximum recent drafts to show."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """List ALL drafts currently stored on your mail server (even drafts created outside CLI)."""
+    config = _load_app_config(env_file=env_file, profile=profile, require_imap=True)
+    try:
+        with ImapDraftTransport(config.imap) as transport:
+            items = transport.list_server_drafts(limit=limit)
+    except Exception as exc:
+        err_console.print(f"[red]Failed to list server drafts:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not items:
+        console.print("[yellow]No drafts found on the mail server.[/yellow]")
+        return
+
+    table = Table(title=f"Server Drafts ({config.imap.username or config.imap.host})")
+    table.add_column("UID", style="cyan")
+    table.add_column("To")
+    table.add_column("Subject")
+    table.add_column("Date")
+    for item in items:
+        table.add_row(item.uid, item.to or "(none)", item.subject or "(no subject)", item.date)
+    console.print(table)
+
+
+@drafts_app.command("send")
+def drafts_send(
+    uid: Optional[list[str]] = typer.Option(
+        None, "--uid", "-u", help="Specific draft UID(s) from 'mailauto drafts list' (repeatable)."
+    ),
+    all_drafts: bool = typer.Option(
+        False, "--all", help="Send ALL drafts currently in your server Drafts folder."
+    ),
+    email_delay: float = typer.Option(0.25, "--email-delay", help="Seconds between sends."),
+    fast: bool = typer.Option(False, "--fast", help="Disable delay between sends."),
+    keep_server_drafts: bool = typer.Option(
+        False, "--keep-server-drafts", help="Keep sent drafts in the server Drafts folder."
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Count matching server drafts without sending."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Send ANY existing draft(s) from your mail server's Drafts folder via SMTP."""
+    if not uid and not all_drafts:
+        err_console.print(
+            "[red]Specify at least one --uid from 'mailauto drafts list', or pass --all.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    config = _load_app_config(
+        env_file=env_file,
+        profile=profile,
+        require_smtp=not dry_run,
+        require_imap=True,
+        require_sender=False,
+    )
+
+    target_uids = None if all_drafts else list(uid or [])
+    if not dry_run and not yes:
+        label = "ALL drafts" if all_drafts else f"draft UID(s) {', '.join(target_uids or [])}"
+        if not typer.confirm(f"Send {label} from {config.imap.username or config.sender.from_email}?"):
+            console.print("[yellow]Cancelled.[/yellow]")
+            raise typer.Exit(code=0)
+
+    try:
+        sent_count, err_count, errors = send_server_drafts(
+            config=config,
+            uids=target_uids,
+            keep_server_drafts=keep_server_drafts,
+            per_email_delay_seconds=0.0 if fast else email_delay,
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        err_console.print(f"[red]Failed to send server drafts:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if dry_run:
+        console.print(f"[cyan]Dry-run:[/cyan] found {sent_count} server draft(s) ready to send.")
+        return
+
+    console.print(f"[green]Sent {sent_count} server draft(s)[/green] (failed: {err_count})")
+    for err in errors:
+        err_console.print(f"[red]- {err}[/red]")

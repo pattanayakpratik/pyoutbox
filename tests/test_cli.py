@@ -388,3 +388,79 @@ def test_cli_fast_flag_zeroes_delays(tmp_path: Path, monkeypatch) -> None:
     assert res.exit_code == 0
     assert captured["batch_delay_seconds"] == 0.0
     assert captured["per_email_delay_seconds"] == 0.0
+
+
+def test_cli_quick_send_and_server_drafts(tmp_path: Path, monkeypatch) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
+        "MAILAUTO_SMTP_USERNAME=me@gmail.com\n"
+        "MAILAUTO_SMTP_PASSWORD=pw\n"
+        "MAILAUTO_FROM_NAME=Me\n"
+        "MAILAUTO_FROM_EMAIL=me@gmail.com\n",
+        encoding="utf-8",
+    )
+    att = tmp_path / "resume.pdf"
+    att.write_bytes(b"%PDF-1.4")
+
+    res_dry = runner.invoke(
+        app,
+        [
+            "quick-send",
+            "--to",
+            "one@example.com, two@example.com",
+            "--cc",
+            "cc@example.com",
+            "--subject",
+            "Quick Hello",
+            "--body",
+            "Hi there",
+            "--attach",
+            str(att),
+            "--dry-run",
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_dry.exit_code == 0
+    assert "Quick Hello" in res_dry.stdout
+    assert "cc@example.com" in res_dry.stdout
+
+    from mail_automation.imap_client import ServerDraftSummary
+
+    class FakeImapCli:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def list_server_drafts(self, limit=30):
+            return [
+                ServerDraftSummary(
+                    uid="77",
+                    message_id="<77@gmail.com>",
+                    to="boss@example.com",
+                    cc="",
+                    subject="Manual Gmail Draft",
+                    date="Sat, 12 Dec 2026",
+                )
+            ]
+
+    monkeypatch.setattr("mail_automation.cli.ImapDraftTransport", FakeImapCli)
+    res_list = runner.invoke(app, ["drafts", "list", "--env-file", str(env_path)])
+    assert res_list.exit_code == 0
+    assert "Manual Gmail Draft" in res_list.stdout
+
+    monkeypatch.setattr(
+        "mail_automation.cli.send_server_drafts",
+        lambda **kwargs: (1, 0, []),
+    )
+    res_send = runner.invoke(
+        app, ["drafts", "send", "--all", "--yes", "--env-file", str(env_path)]
+    )
+    assert res_send.exit_code == 0
+    assert "Sent 1 server draft(s)" in res_send.stdout

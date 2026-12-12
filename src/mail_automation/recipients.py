@@ -17,18 +17,26 @@ EMAIL_REGEX = re.compile(
 )
 
 EMAIL_ALIASES = ("email", "mail id", "mail_id", "mailid", "email id", "email_id", "e-mail", "to")
+CC_ALIASES = ("cc",)
+BCC_ALIASES = ("bcc",)
 SUBJECT_ALIASES = ("subject",)
-BODY_ALIASES = ("body", "message", "content")
+BODY_ALIASES = ("body", "message", "content", "text_body")
+HTML_BODY_ALIASES = ("html", "html_body", "html body")
 ATTACHMENT_ALIASES = ("attachment", "attachments", "file", "files")
+INLINE_ALIASES = ("inline", "inline_image", "inline_images")
 
 RESERVED_FIELDS = {
     *EMAIL_ALIASES,
+    *CC_ALIASES,
+    *BCC_ALIASES,
     "name",
     "consent_source",
     "opted_in_at",
     *SUBJECT_ALIASES,
     *BODY_ALIASES,
+    *HTML_BODY_ALIASES,
     *ATTACHMENT_ALIASES,
+    *INLINE_ALIASES,
 }
 
 
@@ -228,8 +236,11 @@ def load_recipients(
                 continue
 
         attachments = _parse_attachments(_first_field(row, ATTACHMENT_ALIASES))
+        inline_images = _parse_attachments(_first_field(row, INLINE_ALIASES))
         if validate_attachments:
-            missing_files = [p for p in attachments if not Path(p).is_file()]
+            missing_files = [
+                p for p in (*attachments, *inline_images) if not Path(p).is_file()
+            ]
             if missing_files:
                 invalid_rows.append(
                     {
@@ -239,6 +250,28 @@ def load_recipients(
                     }
                 )
                 continue
+
+        raw_cc = _clean_str(_first_field(row, CC_ALIASES))
+        cc_value: str | None = None
+        if raw_cc:
+            parsed_cc = parse_recipient_emails(raw_cc)
+            if parsed_cc is None:
+                invalid_rows.append(
+                    {"row": str(idx), "email": email, "reason": "invalid_cc_syntax"}
+                )
+                continue
+            cc_value = ", ".join(parsed_cc)
+
+        raw_bcc = _clean_str(_first_field(row, BCC_ALIASES))
+        bcc_value: str | None = None
+        if raw_bcc:
+            parsed_bcc = parse_recipient_emails(raw_bcc)
+            if parsed_bcc is None:
+                invalid_rows.append(
+                    {"row": str(idx), "email": email, "reason": "invalid_bcc_syntax"}
+                )
+                continue
+            bcc_value = ", ".join(parsed_bcc)
 
         if email in seen:
             duplicate_count += 1
@@ -264,7 +297,11 @@ def load_recipients(
                 opted_in_at=opted_in_at,
                 subject=_clean_str(_first_field(row, SUBJECT_ALIASES)),
                 body=_clean_str(_first_field(row, BODY_ALIASES)),
+                html_body=_clean_str(_first_field(row, HTML_BODY_ALIASES)),
+                cc=cc_value,
+                bcc=bcc_value,
                 attachments=attachments,
+                inline_images=inline_images,
                 attributes=attributes,
             )
         )

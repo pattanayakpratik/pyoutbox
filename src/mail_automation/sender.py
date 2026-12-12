@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import email
+import email.policy
 import time
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -41,7 +44,11 @@ def _record_to_recipient(record: DeliveryRecord) -> Recipient:
         opted_in_at=record.opted_in_at,
         subject=record.subject,
         body=record.body,
+        html_body=record.html_body,
+        cc=record.cc,
+        bcc=record.bcc,
         attachments=record.attachments,
+        inline_images=record.inline_images,
         attributes=record.attributes,
     )
 
@@ -79,7 +86,11 @@ def send_test_email(
     to_name: str | None = "Test Recipient",
     sample_subject: str | None = None,
     sample_body: str | None = None,
+    sample_html_body: str | None = None,
+    cc: str | None = None,
+    bcc: str | None = None,
     attachments: Sequence[Path | str] = (),
+    inline_images: Sequence[Path | str] = (),
     prefix_subject: bool = True,
     transport_factory: TransportFactory = SmtpTransport,
 ) -> None:
@@ -97,6 +108,9 @@ def send_test_email(
         consent_source="test_send",
         subject=sample_subject,
         body=sample_body,
+        html_body=sample_html_body,
+        cc=cc,
+        bcc=bcc,
     )
     rendered = render_campaign_message(
         subject_template=f"[TEST] {subject_template}" if (prefix_subject and subject_template) else subject_template,
@@ -121,9 +135,124 @@ def send_test_email(
         recipient=recipient,
         rendered=rendered,
         attachments=attachments,
+        inline_images=inline_images,
     )
     with transport_factory(config.smtp) as transport:
         transport.send_message(mime_msg)
+
+
+def send_quick_email(
+    *,
+    config: AppConfig,
+    to_email: str,
+    subject: str,
+    body: str | None = None,
+    html_body: str | None = None,
+    cc: str | None = None,
+    bcc: str | None = None,
+    attachments: Sequence[Path | str] = (),
+    inline_images: Sequence[Path | str] = (),
+    draft_mode: bool = False,
+    dry_run: bool = False,
+    transport_factory: TransportFactory = SmtpTransport,
+    draft_transport_factory: DraftTransportFactory = ImapDraftTransport,
+) -> EmailMessage:
+    """Build and send (or save as draft) a single ad-hoc email without a CSV."""
+    if not config.sender.from_email:
+        raise CampaignSendError("MAILAUTO_FROM_EMAIL must be configured.")
+    if not dry_run:
+        if draft_mode and not config.imap.host:
+            raise CampaignSendError("MAILAUTO_IMAP_HOST (or MAILAUTO_SMTP_HOST) must be configured.")
+        if not draft_mode and not config.smtp.host:
+            raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
+
+    recipient = Recipient(
+        email=to_email.strip().lower(),
+        subject=subject,
+        body=body,
+        html_body=html_body,
+        cc=cc,
+        bcc=bcc,
+    )
+    rendered = render_campaign_message(
+        subject_template=subject,
+        html_template=None,
+        text_template=None,
+        recipient=recipient,
+        sender=config.sender,
+        transactional=True,
+    )
+    mime_msg = build_mime_message(
+        sender=config.sender,
+        recipient=recipient,
+        rendered=rendered,
+        attachments=attachments,
+        inline_images=inline_images,
+    )
+    if dry_run:
+        return mime_msg
+
+    if draft_mode:
+        with draft_transport_factory(config.imap) as draft_transport:
+            draft_transport.send_message(mime_msg)
+    else:
+        with transport_factory(config.smtp) as transport:
+            transport.send_message(mime_msg)
+    return mime_msg
+
+
+def send_server_drafts(
+    *,
+    config: AppConfig,
+    uids: Sequence[str] | None = None,
+    keep_server_drafts: bool = False,
+    per_email_delay_seconds: float = 0.25,
+    dry_run: bool = False,
+    transport_factory: TransportFactory = SmtpTransport,
+    draft_transport_factory: DraftTransportFactory = ImapDraftTransport,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[int, int, list[str]]:
+    """Fetch any existing drafts from IMAP Drafts, send them via SMTP, and delete sent UIDs."""
+    if not config.imap.host:
+        raise CampaignSendError("MAILAUTO_IMAP_HOST (or MAILAUTO_SMTP_HOST) must be configured.")
+    if not dry_run and not config.smtp.host:
+        raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
+
+    with draft_transport_factory(config.imap) as imap_transport:
+        raw_drafts = imap_transport.fetch_raw_drafts(uids)  # type: ignore[attr-defined]
+
+    if not raw_drafts:
+        return 0, 0, []
+
+    if dry_run:
+        return len(raw_drafts), 0, []
+
+    sent_uids: list[str] = []
+    errors: list[str] = []
+    with transport_factory(config.smtp) as smtp_transport:
+        for idx, (uid, raw_bytes) in enumerate(raw_drafts):
+            msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+            if not msg.get("From") and config.sender.from_email:
+                msg["From"] = config.sender.from_email
+            if not any(msg.get(hdr) for hdr in ("To", "Cc", "Bcc")):
+                errors.append(f"UID {uid}: draft has no To/Cc/Bcc recipient.")
+                continue
+            try:
+                smtp_transport.send_message(msg)  # type: ignore[arg-type]
+                sent_uids.append(uid)
+            except Exception as exc:
+                errors.append(f"UID {uid}: {exc}")
+            if per_email_delay_seconds > 0 and idx < len(raw_drafts) - 1:
+                sleep_fn(per_email_delay_seconds)
+
+    if sent_uids and not keep_server_drafts:
+        try:
+            with draft_transport_factory(config.imap) as imap_transport:
+                imap_transport.delete_drafts_by_uid(sent_uids)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    return len(sent_uids), len(errors), errors
 
 
 def run_campaign_send(
@@ -144,6 +273,7 @@ def run_campaign_send(
     dry_run: bool = False,
     draft_mode: bool = False,
     extra_attachments: Sequence[Path | str] = (),
+    extra_inline_images: Sequence[Path | str] = (),
     transport_factory: TransportFactory = SmtpTransport,
     draft_transport_factory: DraftTransportFactory = ImapDraftTransport,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -178,7 +308,8 @@ def run_campaign_send(
         "text",
     )
     campaign_attachments = _merge_attachments(campaign.attachments, extra_attachments)
-    for path in campaign_attachments:
+    campaign_inline = _merge_attachments(campaign.inline_images, extra_inline_images)
+    for path in (*campaign_attachments, *campaign_inline):
         if not path.is_file():
             raise CampaignSendError(f"Campaign attachment file not found: {path}")
 
@@ -229,7 +360,8 @@ def run_campaign_send(
                     continue
                 recipient = _record_to_recipient(record)
                 row_attachments = _merge_attachments(campaign_attachments, record.attachments)
-                for att in row_attachments:
+                row_inline = _merge_attachments(campaign_inline, record.inline_images)
+                for att in (*row_attachments, *row_inline):
                     if not att.is_file():
                         raise CampaignSendError(f"Attachment file not found: {att}")
                 render_campaign_message(
@@ -263,6 +395,7 @@ def run_campaign_send(
 
                 recipient = _record_to_recipient(record)
                 row_attachments = _merge_attachments(campaign_attachments, record.attachments)
+                row_inline = _merge_attachments(campaign_inline, record.inline_images)
                 try:
                     rendered = render_campaign_message(
                         subject_template=campaign.subject_template,
@@ -277,6 +410,7 @@ def run_campaign_send(
                         recipient=recipient,
                         rendered=rendered,
                         attachments=row_attachments,
+                        inline_images=row_inline,
                         attachment_cache=attachment_cache,
                     )
                 except Exception as exc:

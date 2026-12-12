@@ -8,9 +8,16 @@ from typing import Mapping
 
 from dotenv import dotenv_values
 
+from mail_automation.accounts import (
+    DEFAULT_ACCOUNTS_PATH,
+    AccountStoreError,
+    get_account,
+)
 from mail_automation.models import AppConfig, ImapConfig, SecurityMode, SenderIdentity, SmtpConfig
+from mail_automation.providers import detect_provider, get_provider_preset
 
 DEFAULT_DB_PATH = Path("mailauto.db")
+DEFAULT_USER_DB_PATH = Path.home() / ".mailauto" / "mailauto.db"
 GLOBAL_ENV_PATH = Path.home() / ".mailauto" / ".env"
 PROJECT_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 VALID_SECURITY_MODES: tuple[SecurityMode, ...] = ("starttls", "ssl", "none")
@@ -30,13 +37,55 @@ def resolve_env_file(env_file: Path | None) -> Path:
     return Path(".env")
 
 
-def _read_env_sources(env_file: Path | None, environ: Mapping[str, str] | None) -> dict[str, str]:
+def _read_env_sources(
+    env_file: Path | None,
+    environ: Mapping[str, str] | None,
+    *,
+    profile: str | None = None,
+    accounts_file: Path | None = None,
+) -> dict[str, str]:
     merged: dict[str, str] = {}
-    target_env = resolve_env_file(env_file)
-    if target_env.exists():
-        for key, value in dotenv_values(target_env).items():
-            if value is not None:
-                merged[key] = value
+    target_accounts = accounts_file or DEFAULT_ACCOUNTS_PATH
+
+    if profile is not None:
+        try:
+            acct = get_account(profile, path=target_accounts)
+        except AccountStoreError as exc:
+            raise ConfigError(str(exc)) from exc
+        assert acct is not None
+        # Still honor MAILAUTO_DB_PATH from .env if present
+        fallback_env = resolve_env_file(env_file)
+        if fallback_env.exists():
+            db_val = dotenv_values(fallback_env).get("MAILAUTO_DB_PATH")
+            if db_val:
+                merged["MAILAUTO_DB_PATH"] = db_val
+        merged.update(acct.to_env_dict())
+    elif env_file is not None:
+        if env_file.exists():
+            for key, value in dotenv_values(env_file).items():
+                if value is not None:
+                    merged[key] = value
+    else:
+        default_acct = None
+        if environ is None or accounts_file is not None:
+            try:
+                default_acct = get_account(None, path=target_accounts)
+            except AccountStoreError as exc:
+                raise ConfigError(str(exc)) from exc
+        if default_acct is not None:
+            fallback_env = resolve_env_file(None)
+            if fallback_env.exists():
+                db_val = dotenv_values(fallback_env).get("MAILAUTO_DB_PATH")
+                if db_val:
+                    merged["MAILAUTO_DB_PATH"] = db_val
+            merged.update(default_acct.to_env_dict())
+        else:
+            target_env = resolve_env_file(None)
+            if target_env.exists():
+                for key, value in dotenv_values(target_env).items():
+                    if value is not None:
+                        merged[key] = value
+
     source = os.environ if environ is None else environ
     for key, value in source.items():
         merged[key] = value
@@ -44,7 +93,10 @@ def _read_env_sources(env_file: Path | None, environ: Mapping[str, str] | None) 
 
 
 def _derive_imap_host(smtp_host: str) -> str:
-    if smtp_host.lower().startswith("smtp."):
+    lowered = smtp_host.lower()
+    if lowered == "smtp.office365.com":
+        return "outlook.office365.com"
+    if lowered.startswith("smtp."):
         return "imap." + smtp_host[5:]
     return smtp_host
 
@@ -54,18 +106,33 @@ def load_config(
     env_file: Path | None = None,
     db_path_override: Path | None = None,
     environ: Mapping[str, str] | None = None,
+    profile: str | None = None,
+    accounts_file: Path | None = None,
     require_smtp: bool = False,
     require_imap: bool = False,
     require_sender: bool = False,
 ) -> AppConfig:
-    """Load application config from .env and environment variables."""
-    env = _read_env_sources(env_file, environ)
+    """Load application config from account profiles, .env, and environment variables."""
+    env = _read_env_sources(
+        env_file, environ, profile=profile, accounts_file=accounts_file
+    )
 
     raw_db = env.get("MAILAUTO_DB_PATH", "").strip()
     db_path = db_path_override or (Path(raw_db) if raw_db else DEFAULT_DB_PATH)
 
-    host = env.get("MAILAUTO_SMTP_HOST", "").strip()
-    raw_port = env.get("MAILAUTO_SMTP_PORT", "587").strip()
+    from_name = env.get("MAILAUTO_FROM_NAME", "").strip()
+    from_email = env.get("MAILAUTO_FROM_EMAIL", "").strip()
+    reply_to = env.get("MAILAUTO_REPLY_TO", "").strip() or None
+    unsubscribe_url = env.get("MAILAUTO_UNSUBSCRIBE_URL", "").strip() or None
+    unsubscribe_email = env.get("MAILAUTO_UNSUBSCRIBE_EMAIL", "").strip() or None
+
+    detected_provider = detect_provider(from_email) if from_email else None
+    preset = get_provider_preset(detected_provider) if detected_provider else None
+
+    host = env.get("MAILAUTO_SMTP_HOST", "").strip() or (preset.smtp_host if preset else "")
+    raw_port = env.get("MAILAUTO_SMTP_PORT", "").strip() or (
+        str(preset.smtp_port) if preset else "587"
+    )
     try:
         port = int(raw_port)
     except ValueError as exc:
@@ -73,7 +140,10 @@ def load_config(
     if not (1 <= port <= 65535):
         raise ConfigError(f"MAILAUTO_SMTP_PORT out of range (1-65535): {port}")
 
-    raw_security = env.get("MAILAUTO_SMTP_SECURITY", "starttls").strip().lower()
+    raw_security = (
+        env.get("MAILAUTO_SMTP_SECURITY", "").strip().lower()
+        or (preset.smtp_security if preset else "starttls")
+    )
     if raw_security not in VALID_SECURITY_MODES:
         raise ConfigError(
             f"Invalid MAILAUTO_SMTP_SECURITY: {raw_security!r}. "
@@ -89,23 +159,23 @@ def load_config(
     if timeout <= 0:
         raise ConfigError("MAILAUTO_SMTP_TIMEOUT must be positive.")
 
-    username = env.get("MAILAUTO_SMTP_USERNAME", "").strip()
+    username = env.get("MAILAUTO_SMTP_USERNAME", "").strip() or from_email
     password = env.get("MAILAUTO_SMTP_PASSWORD", "")
 
     if require_smtp and not host:
         raise ConfigError("MAILAUTO_SMTP_HOST is required for sending email.")
 
-    from_name = env.get("MAILAUTO_FROM_NAME", "").strip()
-    from_email = env.get("MAILAUTO_FROM_EMAIL", "").strip()
-    reply_to = env.get("MAILAUTO_REPLY_TO", "").strip() or None
-    unsubscribe_url = env.get("MAILAUTO_UNSUBSCRIBE_URL", "").strip() or None
-    unsubscribe_email = env.get("MAILAUTO_UNSUBSCRIBE_EMAIL", "").strip() or None
-
     if require_sender and not from_email:
         raise ConfigError("MAILAUTO_FROM_EMAIL is required to identify the sender.")
 
-    imap_host = env.get("MAILAUTO_IMAP_HOST", "").strip() or _derive_imap_host(host)
-    raw_imap_port = env.get("MAILAUTO_IMAP_PORT", "993").strip()
+    imap_host = (
+        env.get("MAILAUTO_IMAP_HOST", "").strip()
+        or (preset.imap_host if preset else "")
+        or _derive_imap_host(host)
+    )
+    raw_imap_port = env.get("MAILAUTO_IMAP_PORT", "").strip() or (
+        str(preset.imap_port) if preset else "993"
+    )
     try:
         imap_port = int(raw_imap_port)
     except ValueError as exc:

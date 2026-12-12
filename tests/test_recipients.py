@@ -144,3 +144,25 @@ def test_load_csv_supports_multi_recipient_cell(tmp_path: Path) -> None:
 
     report_both = load_recipients(csv_file)
     assert report_both.valid[0].email == "rishab@rezifi.com, support@rezifi.com"
+
+
+def test_load_csv_supports_cc_bcc_html_and_inline_images(tmp_path: Path) -> None:
+    logo = tmp_path / "logo.png"
+    logo.write_bytes(b"\x89PNG\r\n\x1a\n")
+    csv_file = tmp_path / "rich.csv"
+    csv_file.write_text(
+        "email,subject,body,html_body,cc,bcc,inline\n"
+        f'to@example.com,Hello,Plain,"<p>Hi <img src=""cid:logo.png""></p>","cc1@example.com, cc2@example.com",bcc@example.com,{logo}\n'
+        "badcc@example.com,Hello,Plain,,not-valid,,\n",
+        encoding="utf-8",
+    )
+
+    report = load_recipients(csv_file)
+    assert len(report.valid) == 1
+    row = report.valid[0]
+    assert row.cc == "cc1@example.com, cc2@example.com"
+    assert row.bcc == "bcc@example.com"
+    assert row.html_body == '<p>Hi <img src="cid:logo.png"></p>'
+    assert row.inline_images == (str(logo),)
+    assert len(report.invalid_rows) == 1
+    assert report.invalid_rows[0]["reason"] == "invalid_cc_syntax"
