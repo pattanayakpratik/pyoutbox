@@ -52,11 +52,14 @@ def build_mime_message(
         if sender.from_name
         else sender.from_email
     )
-    msg["To"] = (
-        formataddr((recipient.name, recipient.email))
-        if recipient.name
-        else recipient.email
-    )
+    if "," in recipient.email:
+        msg["To"] = recipient.email
+    else:
+        msg["To"] = (
+            formataddr((recipient.name, recipient.email))
+            if recipient.name
+            else recipient.email
+        )
     msg["Subject"] = rendered.subject
     if sender.reply_to:
         msg["Reply-To"] = sender.reply_to

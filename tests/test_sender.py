@@ -234,3 +234,21 @@ def test_send_per_row_subject_body_and_attachments(tmp_path: Path) -> None:
         ("terms.txt", b"Terms and conditions"),
         ("receipt.pdf", b"%PDF-1.4 receipt"),
     ]
+
+
+def test_build_mime_message_multi_to_header() -> None:
+    from mail_automation.smtp_client import build_mime_message
+    from mail_automation.templates import RenderedMessage
+
+    msg = build_mime_message(
+        sender=SenderIdentity(from_name="Pratik", from_email="p@example.com"),
+        recipient=Recipient(email="rishab@rezifi.com, support@rezifi.com"),
+        rendered=RenderedMessage(
+            subject="Application",
+            text_body="Hello",
+            html_body=None,
+            unsubscribe_url=None,
+            unsubscribe_email=None,
+        ),
+    )
+    assert msg["To"] == "rishab@rezifi.com, support@rezifi.com"

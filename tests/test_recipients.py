@@ -126,3 +126,21 @@ def test_load_csv_with_mail_id_subject_body_and_attachments(tmp_path: Path) -> N
     assert report.valid[0].attachments == (str(att1), str(att2))
     assert len(report.invalid_rows) == 1
     assert report.invalid_rows[0]["reason"].startswith("missing_attachment:")
+
+
+def test_load_csv_supports_multi_recipient_cell(tmp_path: Path) -> None:
+    csv_file = tmp_path / "multi.csv"
+    csv_file.write_text(
+        "mail id ,Subject,body\n"
+        '"rishab@rezifi.com, support@rezifi.com",Gen AI Engineer,"Hi team"\n'
+        '"bad@example.com, not-valid",Broken,"Hi"\n',
+        encoding="utf-8",
+    )
+
+    report = load_recipients(csv_file, suppressed_emails={"support@rezifi.com"})
+    assert len(report.valid) == 1
+    assert report.valid[0].email == "rishab@rezifi.com"
+    assert len(report.invalid_rows) == 1
+
+    report_both = load_recipients(csv_file)
+    assert report_both.valid[0].email == "rishab@rezifi.com, support@rezifi.com"

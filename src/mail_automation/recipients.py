@@ -41,6 +41,22 @@ def normalize_email(email: str) -> str:
     return email.strip().lower()
 
 
+def parse_recipient_emails(raw_value: str) -> list[str] | None:
+    """Parse one or more comma/semicolon-separated emails; return None if any is invalid."""
+    parts = [normalize_email(part) for part in re.split(r"[,;]", raw_value) if part.strip()]
+    if not parts:
+        return None
+    deduped: list[str] = []
+    seen_local: set[str] = set()
+    for addr in parts:
+        if not is_valid_email(addr):
+            return None
+        if addr not in seen_local:
+            seen_local.add(addr)
+            deduped.append(addr)
+    return deduped
+
+
 def is_valid_email(email: str) -> bool:
     """Validate email syntax using practical RFC limits."""
     candidate = email.strip()
@@ -174,13 +190,15 @@ def load_recipients(
 
     for idx, row in enumerate(raw_rows, start=1):
         raw_email = _clean_str(_first_field(row, EMAIL_ALIASES)) or ""
-        email = normalize_email(raw_email)
+        parsed_emails = parse_recipient_emails(raw_email)
 
-        if not is_valid_email(email):
+        if parsed_emails is None:
             invalid_rows.append(
                 {"row": str(idx), "email": raw_email, "reason": "invalid_email_syntax"}
             )
             continue
+
+        email = ", ".join(parsed_emails)
 
         consent_source = _clean_str(row.get("consent_source"))
         opted_in_at = _clean_str(row.get("opted_in_at"))
@@ -195,10 +213,15 @@ def load_recipients(
             continue
 
         if check_mx:
-            domain = email.partition("@")[2]
-            if domain not in mx_cache:
-                mx_cache[domain] = mx_fn(domain)
-            if not mx_cache[domain]:
+            no_mx = False
+            for addr in parsed_emails:
+                domain = addr.partition("@")[2]
+                if domain not in mx_cache:
+                    mx_cache[domain] = mx_fn(domain)
+                if not mx_cache[domain]:
+                    no_mx = True
+                    break
+            if no_mx:
                 invalid_rows.append(
                     {"row": str(idx), "email": email, "reason": "no_mx_record"}
                 )
@@ -222,9 +245,11 @@ def load_recipients(
             continue
         seen.add(email)
 
-        if email in suppressed:
+        eligible_emails = [addr for addr in parsed_emails if addr not in suppressed]
+        if not eligible_emails:
             suppressed_count += 1
             continue
+        email = ", ".join(eligible_emails)
 
         attributes = {
             k: v
