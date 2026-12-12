@@ -38,7 +38,14 @@ def test_campaign_and_delivery_lifecycle(tmp_path: Path) -> None:
     db.mark_delivery_failed(pending[1].id, "550 mailbox unavailable")
 
     stats = db.get_campaign_stats("camp-1")
-    assert stats == {"pending": 0, "sent": 1, "failed": 1, "suppressed": 0, "total": 2}
+    assert stats == {
+        "pending": 0,
+        "sent": 1,
+        "drafted": 0,
+        "failed": 1,
+        "suppressed": 0,
+        "total": 2,
+    }
     failures = db.get_recent_failures("camp-1")
     assert len(failures) == 1
     assert failures[0].last_error == "550 mailbox unavailable"

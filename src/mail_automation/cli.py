@@ -51,6 +51,7 @@ def _load_app_config(
     env_file: Path | None = None,
     db_path: Path | None = None,
     require_smtp: bool = False,
+    require_imap: bool = False,
     require_sender: bool = False,
 ) -> AppConfig:
     try:
@@ -58,6 +59,7 @@ def _load_app_config(
             env_file=env_file,
             db_path_override=db_path,
             require_smtp=require_smtp,
+            require_imap=require_imap,
             require_sender=require_sender,
         )
     except ConfigError as exc:
@@ -93,13 +95,22 @@ def _print_import_summary(report: ImportReport) -> None:
 
 
 def _print_send_summary(summary: SendSummary, max_failure_rate: float) -> None:
-    table = Table(title=f"Campaign Send Summary ({summary.campaign_id})")
+    title = (
+        f"Draft Creation Summary ({summary.campaign_id})"
+        if summary.draft_mode
+        else f"Campaign Send Summary ({summary.campaign_id})"
+    )
+    table = Table(title=title)
     table.add_column("Metric", style="bold")
     table.add_column("Value", justify="right")
     table.add_row("Dry run", str(summary.dry_run))
+    table.add_row("Mode", "IMAP Drafts" if summary.draft_mode else "SMTP Send")
     table.add_row("Pending at start", str(summary.total_pending))
     table.add_row("Attempted", str(summary.attempted))
-    table.add_row("Sent", f"[green]{summary.sent}[/green]")
+    table.add_row(
+        "Saved as drafts" if summary.draft_mode else "Sent",
+        f"[green]{summary.sent}[/green]",
+    )
     table.add_row("Failed", f"[red]{summary.failed}[/red]")
     table.add_row("Suppressed skipped", str(summary.suppressed_skipped))
     table.add_row("Paused by circuit breaker", str(summary.paused_by_circuit_breaker))
@@ -469,7 +480,10 @@ def send(
         False, "--retry-failed", help="Include previously failed deliveries."
     ),
     dry_run: bool = typer.Option(
-        False, "--dry-run", help="Render & validate without connecting to SMTP or updating DB."
+        False, "--dry-run", help="Render & validate without connecting to SMTP/IMAP or updating DB."
+    ),
+    draft: bool = typer.Option(
+        False, "--draft", "--drafts", help="Save emails to IMAP Drafts instead of sending."
     ),
     attach: Optional[list[Path]] = typer.Option(
         None, "--attach", "-a", help="Additional attachment file path (repeatable)."
@@ -478,11 +492,12 @@ def send(
     db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
 ) -> None:
-    """Send or resume a campaign in rate-limited batches."""
+    """Send or save drafts for a campaign in rate-limited batches."""
     config = _load_app_config(
         env_file=env_file,
         db_path=db_path,
-        require_smtp=not dry_run,
+        require_smtp=not dry_run and not draft,
+        require_imap=not dry_run and draft,
         require_sender=True,
     )
     db = _open_db(config)
@@ -493,16 +508,17 @@ def send(
 
     pending = db.get_deliveries_to_send(campaign, include_failed=retry_failed)
     if not pending:
-        console.print(f"[yellow]No pending recipients to send for campaign '{campaign}'.[/yellow]")
+        console.print(f"[yellow]No pending recipients to process for campaign '{campaign}'.[/yellow]")
         raise typer.Exit(code=0)
 
     if not dry_run and not yes:
+        verb = "Save drafts for" if draft else "Send"
         confirmed = typer.confirm(
-            f"Send campaign '{campaign}' ({camp.name}) to {len(pending)} recipients "
+            f"{verb} campaign '{campaign}' ({camp.name}) for {len(pending)} recipients "
             f"from {config.sender.from_email}?"
         )
         if not confirmed:
-            console.print("[yellow]Send cancelled.[/yellow]")
+            console.print("[yellow]Cancelled.[/yellow]")
             raise typer.Exit(code=0)
 
     try:
@@ -518,56 +534,38 @@ def send(
             min_sample_for_breaker=min_sample,
             include_failed=retry_failed,
             dry_run=dry_run,
+            draft_mode=draft,
             extra_attachments=attach or (),
         )
     except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
-        err_console.print(f"[red]Send failed:[/red] {exc}")
+        err_console.print(f"[red]Operation failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
     _print_send_summary(summary, max_failure_rate)
 
 
-@app.command("send-csv")
-def send_csv(
-    file: Path = typer.Argument(
-        ..., help="CSV or JSON file containing mail id, Subject, and body columns."
-    ),
-    attach: Optional[list[Path]] = typer.Option(
-        None,
-        "--attach",
-        "--resume",
-        "-a",
-        help="Shared attachment (e.g. resume.pdf) to send with every email.",
-    ),
-    campaign: Optional[str] = typer.Option(
-        None, "--campaign", "-c", help="Optional campaign ID (auto-generated if omitted)."
-    ),
-    batch_size: int = typer.Option(10, "--batch-size", help="Messages per SMTP batch."),
-    batch_delay: float = typer.Option(
-        5.0, "--batch-delay", help="Seconds to pause between batches."
-    ),
-    email_delay: float = typer.Option(
-        2.0, "--email-delay", help="Seconds to pause between each email."
-    ),
-    max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient SMTP errors."),
-    max_failure_rate: float = typer.Option(
-        0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
-    ),
-    min_sample: int = typer.Option(
-        5, "--min-sample", help="Minimum sends before circuit breaker evaluates."
-    ),
-    dry_run: bool = typer.Option(
-        False, "--dry-run", help="Validate, preview, and test rendering without sending."
-    ),
-    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
-    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
-    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+def _execute_csv_workflow(
+    *,
+    file: Path,
+    attach: Optional[list[Path]],
+    campaign: Optional[str],
+    batch_size: int,
+    batch_delay: float,
+    email_delay: float,
+    max_retries: int,
+    max_failure_rate: float,
+    min_sample: int,
+    dry_run: bool,
+    draft_mode: bool,
+    yes: bool,
+    db_path: Optional[Path],
+    env_file: Optional[Path],
 ) -> None:
-    """One-step command to send tailored per-row emails from a CSV with a shared attachment/resume."""
     config = _load_app_config(
         env_file=env_file,
         db_path=db_path,
-        require_smtp=not dry_run,
+        require_smtp=not dry_run and not draft_mode,
+        require_imap=not dry_run and draft_mode,
         require_sender=True,
     )
     db = _open_db(config)
@@ -586,7 +584,7 @@ def send_csv(
 
     _print_import_summary(report)
     if not report.valid:
-        err_console.print("[red]No valid, non-suppressed recipients found to send.[/red]")
+        err_console.print("[red]No valid, non-suppressed recipients found.[/red]")
         raise typer.Exit(code=1)
 
     missing_fields = [
@@ -594,7 +592,7 @@ def send_csv(
     ]
     if missing_fields:
         err_console.print(
-            "[red]Every row in send-csv must have both Subject and body populated. "
+            "[red]Every row must have both Subject and body populated. "
             f"Missing on: {', '.join(missing_fields[:5])}[/red]"
         )
         raise typer.Exit(code=1)
@@ -636,17 +634,19 @@ def send_csv(
                 suppressed_skipped=report.suppressed_count,
                 paused_by_circuit_breaker=False,
                 dry_run=True,
+                draft_mode=draft_mode,
             ),
             max_failure_rate,
         )
         return
 
     if not yes:
+        action_label = "Save drafts for" if draft_mode else "Send"
         confirmed = typer.confirm(
-            f"Send {len(report.valid)} tailored emails from {config.sender.from_email}?"
+            f"{action_label} {len(report.valid)} tailored emails from {config.sender.from_email}?"
         )
         if not confirmed:
-            console.print("[yellow]Send cancelled.[/yellow]")
+            console.print("[yellow]Cancelled.[/yellow]")
             raise typer.Exit(code=0)
 
     campaign_id = campaign or f"csv-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
@@ -672,13 +672,127 @@ def send_csv(
             max_failure_rate=max_failure_rate,
             min_sample_for_breaker=min_sample,
             dry_run=False,
+            draft_mode=draft_mode,
             extra_attachments=attach or (),
         )
     except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
-        err_console.print(f"[red]Send failed:[/red] {exc}")
+        err_console.print(f"[red]Operation failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
     _print_send_summary(summary, max_failure_rate)
+
+
+@app.command("send-csv")
+def send_csv(
+    file: Path = typer.Argument(
+        ..., help="CSV or JSON file containing mail id, Subject, and body columns."
+    ),
+    attach: Optional[list[Path]] = typer.Option(
+        None,
+        "--attach",
+        "--resume",
+        "-a",
+        help="Shared attachment (e.g. resume.pdf) to include with every email.",
+    ),
+    campaign: Optional[str] = typer.Option(
+        None, "--campaign", "-c", help="Optional campaign ID (auto-generated if omitted)."
+    ),
+    batch_size: int = typer.Option(10, "--batch-size", help="Messages per batch."),
+    batch_delay: float = typer.Option(
+        5.0, "--batch-delay", help="Seconds to pause between batches."
+    ),
+    email_delay: float = typer.Option(
+        2.0, "--email-delay", help="Seconds to pause between each email."
+    ),
+    max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient errors."),
+    max_failure_rate: float = typer.Option(
+        0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
+    ),
+    min_sample: int = typer.Option(
+        5, "--min-sample", help="Minimum items before circuit breaker evaluates."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Validate, preview, and test rendering without sending."
+    ),
+    draft: bool = typer.Option(
+        False, "--draft", "--drafts", help="Save to IMAP Drafts instead of sending."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Send tailored per-row emails (or save as IMAP drafts with --draft) from a CSV."""
+    _execute_csv_workflow(
+        file=file,
+        attach=attach,
+        campaign=campaign,
+        batch_size=batch_size,
+        batch_delay=batch_delay,
+        email_delay=email_delay,
+        max_retries=max_retries,
+        max_failure_rate=max_failure_rate,
+        min_sample=min_sample,
+        dry_run=dry_run,
+        draft_mode=draft,
+        yes=yes,
+        db_path=db_path,
+        env_file=env_file,
+    )
+
+
+@app.command("drafts-csv")
+def drafts_csv(
+    file: Path = typer.Argument(
+        ..., help="CSV or JSON file containing mail id, Subject, and body columns."
+    ),
+    attach: Optional[list[Path]] = typer.Option(
+        None,
+        "--attach",
+        "--resume",
+        "-a",
+        help="Shared attachment (e.g. resume.pdf) to include in every draft.",
+    ),
+    campaign: Optional[str] = typer.Option(
+        None, "--campaign", "-c", help="Optional campaign ID (auto-generated if omitted)."
+    ),
+    batch_size: int = typer.Option(10, "--batch-size", help="Drafts per IMAP connection batch."),
+    batch_delay: float = typer.Option(
+        1.0, "--batch-delay", help="Seconds to pause between batches."
+    ),
+    email_delay: float = typer.Option(
+        0.2, "--email-delay", help="Seconds to pause between each draft."
+    ),
+    max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient errors."),
+    max_failure_rate: float = typer.Option(
+        0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
+    ),
+    min_sample: int = typer.Option(
+        5, "--min-sample", help="Minimum items before circuit breaker evaluates."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Validate, preview, and test rendering without creating drafts."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Create IMAP/Gmail Drafts (with attachments) from a CSV instead of sending."""
+    _execute_csv_workflow(
+        file=file,
+        attach=attach,
+        campaign=campaign,
+        batch_size=batch_size,
+        batch_delay=batch_delay,
+        email_delay=email_delay,
+        max_retries=max_retries,
+        max_failure_rate=max_failure_rate,
+        min_sample=min_sample,
+        dry_run=dry_run,
+        draft_mode=True,
+        yes=yes,
+        db_path=db_path,
+        env_file=env_file,
+    )
 
 
 @app.command()
@@ -703,6 +817,7 @@ def status(
         table.add_column("Name")
         table.add_column("Status")
         table.add_column("Sent", justify="right")
+        table.add_column("Drafted", justify="right")
         table.add_column("Pending", justify="right")
         table.add_column("Failed", justify="right")
         table.add_column("Created")
@@ -713,6 +828,7 @@ def status(
                 camp.name,
                 camp.status,
                 str(stats["sent"]),
+                str(stats["drafted"]),
                 str(stats["pending"]),
                 str(stats["failed"]),
                 camp.created_at,
@@ -732,6 +848,7 @@ def status(
     table.add_row("Total queued", str(stats["total"]))
     table.add_row("Pending", str(stats["pending"]))
     table.add_row("Sent", f"[green]{stats['sent']}[/green]")
+    table.add_row("Drafted", f"[cyan]{stats['drafted']}[/cyan]")
     table.add_row("Failed", f"[red]{stats['failed']}[/red]")
     table.add_row("Suppressed", str(stats["suppressed"]))
     console.print(table)

@@ -236,3 +236,73 @@ def test_cli_send_csv_with_shared_resume_dry_run_and_send(
         assert msg["List-Unsubscribe"] is None
         atts = [(p.get_filename(), p.get_payload(decode=True)) for p in msg.iter_attachments()]
         assert atts == [("resume.pdf", b"%PDF-1.4 my-resume")]
+
+
+def test_cli_drafts_csv_creates_drafts_without_sending(tmp_path: Path, monkeypatch) -> None:
+    db_path = tmp_path / "drafts.db"
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
+        "MAILAUTO_SMTP_USERNAME=candidate@gmail.com\n"
+        "MAILAUTO_SMTP_PASSWORD=secret\n"
+        "MAILAUTO_FROM_NAME=Candidate\n"
+        "MAILAUTO_FROM_EMAIL=candidate@gmail.com\n",
+        encoding="utf-8",
+    )
+    resume = tmp_path / "resume.pdf"
+    resume.write_bytes(b"%PDF-1.4 resume")
+    jobs_csv = tmp_path / "jobs.csv"
+    jobs_csv.write_text(
+        "mail id,Subject,body\n"
+        'hr@company1.example,Role 1,"Hi team,\nResume attached."\n',
+        encoding="utf-8",
+    )
+
+    drafted_messages = []
+
+    class DummyImapTransport:
+        def __init__(self, imap_cfg):
+            self.imap_cfg = imap_cfg
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def send_message(self, msg):
+            drafted_messages.append(msg)
+
+    import mail_automation.sender as sender_mod
+
+    monkeypatch.setattr(
+        "mail_automation.cli.run_campaign_send",
+        lambda **kwargs: sender_mod.run_campaign_send(
+            **{
+                **kwargs,
+                "draft_transport_factory": DummyImapTransport,
+                "sleep_fn": lambda _: None,
+            }
+        ),
+    )
+
+    res = runner.invoke(
+        app,
+        [
+            "drafts-csv",
+            str(jobs_csv),
+            "--resume",
+            str(resume),
+            "--campaign",
+            "draft-batch-1",
+            "--yes",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res.exit_code == 0
+    assert "Saved as drafts" in res.stdout
+    assert len(drafted_messages) == 1
+    assert drafted_messages[0]["Subject"] == "Role 1"

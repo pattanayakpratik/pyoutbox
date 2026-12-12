@@ -6,7 +6,13 @@ from email.message import EmailMessage
 from pathlib import Path
 
 from mail_automation.db import MailDatabase
-from mail_automation.models import AppConfig, Recipient, SenderIdentity, SmtpConfig
+from mail_automation.models import (
+    AppConfig,
+    ImapConfig,
+    Recipient,
+    SenderIdentity,
+    SmtpConfig,
+)
 from mail_automation.sender import run_campaign_send, send_test_email
 from mail_automation.smtp_client import SmtpDeliveryError
 
@@ -44,6 +50,7 @@ class FakeTransport:
 def _config(tmp_path: Path) -> AppConfig:
     return AppConfig(
         smtp=SmtpConfig(host="smtp.example.com", port=587, username="u", password="p"),
+        imap=ImapConfig(host="imap.example.com", port=993, username="u", password="p"),
         sender=SenderIdentity(
             from_name="Sender",
             from_email="news@example.com",
@@ -252,3 +259,24 @@ def test_build_mime_message_multi_to_header() -> None:
         ),
     )
     assert msg["To"] == "rishab@rezifi.com, support@rezifi.com"
+
+
+def test_run_campaign_draft_mode_marks_deliveries_drafted(tmp_path: Path) -> None:
+    FakeTransport.sessions_opened = 0
+    FakeTransport.sent_messages = []
+
+    db, cfg = _setup_campaign(tmp_path, 2)
+    summary = run_campaign_send(
+        db=db,
+        config=cfg,
+        campaign_id="c1",
+        draft_mode=True,
+        draft_transport_factory=lambda imap_cfg: FakeTransport(cfg.smtp),
+        sleep_fn=lambda _: None,
+    )
+
+    assert summary.draft_mode is True
+    assert summary.sent == 2
+    assert db.get_campaign_stats("c1")["drafted"] == 2
+    assert db.get_campaign_stats("c1")["sent"] == 0
+    assert len(FakeTransport.sent_messages) == 2

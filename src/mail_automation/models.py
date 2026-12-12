@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 SecurityMode = Literal["starttls", "ssl", "none"]
-DeliveryStatus = Literal["pending", "sent", "failed", "suppressed"]
+DeliveryStatus = Literal["pending", "sent", "drafted", "failed", "suppressed"]
 SuppressionReason = Literal["unsubscribed", "bounced", "complained", "manual"]
 CampaignStatus = Literal["draft", "sending", "paused", "completed"]
 
@@ -21,6 +21,18 @@ class SmtpConfig:
     username: str = ""
     password: str = ""
     security: SecurityMode = "starttls"
+    timeout_seconds: float = 30.0
+
+
+@dataclass(frozen=True)
+class ImapConfig:
+    """IMAP transport settings used to save messages as server drafts."""
+
+    host: str
+    port: int = 993
+    username: str = ""
+    password: str = ""
+    drafts_mailbox: str | None = None
     timeout_seconds: float = 30.0
 
 
@@ -42,6 +54,7 @@ class AppConfig:
     smtp: SmtpConfig
     sender: SenderIdentity
     db_path: Path
+    imap: ImapConfig = field(default_factory=lambda: ImapConfig(host=""))
 
 
 @dataclass(frozen=True)
@@ -127,3 +140,4 @@ class SendSummary:
     suppressed_skipped: int
     paused_by_circuit_breaker: bool
     dry_run: bool
+    draft_mode: bool = False

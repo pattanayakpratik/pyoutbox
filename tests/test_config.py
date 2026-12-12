@@ -34,3 +34,19 @@ def test_resolve_env_file_prefers_explicit_then_cwd_then_fallbacks(
     assert resolve_env_file(None) == Path(".env")
     cfg_local = load_config(environ={})
     assert cfg_local.sender.from_email == "local@example.com"
+
+
+def test_imap_config_derived_from_smtp(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
+        "MAILAUTO_SMTP_USERNAME=user@gmail.com\n"
+        "MAILAUTO_SMTP_PASSWORD=app-pass\n"
+        "MAILAUTO_FROM_EMAIL=user@gmail.com\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(env_file=env_file, environ={}, require_imap=True)
+    assert cfg.imap.host == "imap.gmail.com"
+    assert cfg.imap.port == 993
+    assert cfg.imap.username == "user@gmail.com"
+    assert cfg.imap.password == "app-pass"

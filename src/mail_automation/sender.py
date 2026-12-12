@@ -7,9 +7,11 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from mail_automation.db import MailDatabase
+from mail_automation.imap_client import ImapDraftTransport
 from mail_automation.models import (
     AppConfig,
     DeliveryRecord,
+    ImapConfig,
     Recipient,
     SendSummary,
     SmtpConfig,
@@ -23,6 +25,7 @@ from mail_automation.smtp_client import (
 from mail_automation.templates import load_template_text, render_campaign_message
 
 TransportFactory = Callable[[SmtpConfig], MailTransport]
+DraftTransportFactory = Callable[[ImapConfig], MailTransport]
 ProgressCallback = Callable[[DeliveryRecord, str], None]
 
 
@@ -136,12 +139,14 @@ def run_campaign_send(
     min_sample_for_breaker: int = 10,
     include_failed: bool = False,
     dry_run: bool = False,
+    draft_mode: bool = False,
     extra_attachments: Sequence[Path | str] = (),
     transport_factory: TransportFactory = SmtpTransport,
+    draft_transport_factory: DraftTransportFactory = ImapDraftTransport,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_progress: ProgressCallback | None = None,
 ) -> SendSummary:
-    """Execute or resume a campaign in rate-limited batches."""
+    """Execute or resume a campaign in rate-limited batches (SMTP send or IMAP drafts)."""
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1.")
     if batch_delay_seconds < 0 or per_email_delay_seconds < 0:
@@ -155,8 +160,11 @@ def run_campaign_send(
 
     if not config.sender.from_email:
         raise CampaignSendError("MAILAUTO_FROM_EMAIL must be configured.")
-    if not dry_run and not config.smtp.host:
-        raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
+    if not dry_run:
+        if draft_mode and not config.imap.host:
+            raise CampaignSendError("MAILAUTO_IMAP_HOST (or MAILAUTO_SMTP_HOST) must be configured.")
+        if not draft_mode and not config.smtp.host:
+            raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
 
     html_tpl = load_template_text(
         Path(campaign.html_template_path) if campaign.html_template_path else None,
@@ -183,6 +191,7 @@ def run_campaign_send(
             suppressed_skipped=0,
             paused_by_circuit_breaker=False,
             dry_run=dry_run,
+            draft_mode=draft_mode,
         )
 
     suppressed_map = db.get_suppressed_map()
@@ -227,7 +236,12 @@ def run_campaign_send(
                     on_progress(record, "dry-run-ok")
             continue
 
-        with transport_factory(config.smtp) as transport:
+        active_transport = (
+            draft_transport_factory(config.imap)
+            if draft_mode
+            else transport_factory(config.smtp)
+        )
+        with active_transport as transport:
             for item_index, record in enumerate(batch):
                 reason = suppressed_map.get(record.email)
                 if reason is not None:
@@ -285,12 +299,15 @@ def run_campaign_send(
 
                 attempted += 1
                 if delivered:
-                    db.mark_delivery_sent(record.id)
+                    if draft_mode:
+                        db.mark_delivery_drafted(record.id)
+                    else:
+                        db.mark_delivery_sent(record.id)
                     sent += 1
                     if on_progress:
-                        on_progress(record, "sent")
+                        on_progress(record, "drafted" if draft_mode else "sent")
                 else:
-                    db.mark_delivery_failed(record.id, last_err or "Unknown SMTP error")
+                    db.mark_delivery_failed(record.id, last_err or "Unknown transport error")
                     failed += 1
                     if on_progress:
                         on_progress(record, f"failed ({last_err})")
@@ -328,4 +345,5 @@ def run_campaign_send(
         suppressed_skipped=suppressed_skipped,
         paused_by_circuit_breaker=paused_by_breaker,
         dry_run=dry_run,
+        draft_mode=draft_mode,
     )

@@ -31,12 +31,17 @@ Prepare a CSV like [examples/job_applications.csv](examples/job_applications.csv
    mailauto send-csv examples/job_applications.csv --resume path/to/resume.pdf --dry-run
    ```
 
-2. **Send with rate limiting** (prompts for confirmation unless `--yes` is passed):
+2. **Create Gmail/IMAP Drafts instead of sending immediately** (`drafts-csv` or `--draft`):
+   ```powershell
+   mailauto drafts-csv examples/job_applications.csv --resume path/to/resume.pdf
+   ```
+
+3. **Or send directly with rate limiting** (prompts for confirmation unless `--yes` is passed):
    ```powershell
    mailauto send-csv examples/job_applications.csv --resume path/to/resume.pdf
    ```
 
-3. **Check sent/failed logs**:
+4. **Check sent/drafted/failed logs**:
    ```powershell
    mailauto status
    ```

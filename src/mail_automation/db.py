@@ -230,7 +230,14 @@ class MailDatabase:
 
     def get_campaign_stats(self, campaign_id: str) -> dict[str, int]:
         """Return delivery counts grouped by status for a campaign."""
-        stats = {"pending": 0, "sent": 0, "failed": 0, "suppressed": 0, "total": 0}
+        stats = {
+            "pending": 0,
+            "sent": 0,
+            "drafted": 0,
+            "failed": 0,
+            "suppressed": 0,
+            "total": 0,
+        }
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -272,6 +279,18 @@ class MailDatabase:
                 """
                 UPDATE deliveries
                 SET status = 'sent', attempts = attempts + 1, last_error = NULL, sent_at = ?
+                WHERE id = ?
+                """,
+                (utc_now_iso(), delivery_id),
+            )
+
+    def mark_delivery_drafted(self, delivery_id: int) -> None:
+        """Mark a delivery as saved to the mail server's Drafts folder."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE deliveries
+                SET status = 'drafted', attempts = attempts + 1, last_error = NULL, sent_at = ?
                 WHERE id = ?
                 """,
                 (utc_now_iso(), delivery_id),

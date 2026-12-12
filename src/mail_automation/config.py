@@ -8,7 +8,7 @@ from typing import Mapping
 
 from dotenv import dotenv_values
 
-from mail_automation.models import AppConfig, SecurityMode, SenderIdentity, SmtpConfig
+from mail_automation.models import AppConfig, ImapConfig, SecurityMode, SenderIdentity, SmtpConfig
 
 DEFAULT_DB_PATH = Path("mailauto.db")
 GLOBAL_ENV_PATH = Path.home() / ".mailauto" / ".env"
@@ -43,12 +43,19 @@ def _read_env_sources(env_file: Path | None, environ: Mapping[str, str] | None) 
     return merged
 
 
+def _derive_imap_host(smtp_host: str) -> str:
+    if smtp_host.lower().startswith("smtp."):
+        return "imap." + smtp_host[5:]
+    return smtp_host
+
+
 def load_config(
     *,
     env_file: Path | None = None,
     db_path_override: Path | None = None,
     environ: Mapping[str, str] | None = None,
     require_smtp: bool = False,
+    require_imap: bool = False,
     require_sender: bool = False,
 ) -> AppConfig:
     """Load application config from .env and environment variables."""
@@ -97,6 +104,22 @@ def load_config(
     if require_sender and not from_email:
         raise ConfigError("MAILAUTO_FROM_EMAIL is required to identify the sender.")
 
+    imap_host = env.get("MAILAUTO_IMAP_HOST", "").strip() or _derive_imap_host(host)
+    raw_imap_port = env.get("MAILAUTO_IMAP_PORT", "993").strip()
+    try:
+        imap_port = int(raw_imap_port)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid MAILAUTO_IMAP_PORT: {raw_imap_port!r}") from exc
+    if not (1 <= imap_port <= 65535):
+        raise ConfigError(f"MAILAUTO_IMAP_PORT out of range (1-65535): {imap_port}")
+
+    imap_username = env.get("MAILAUTO_IMAP_USERNAME", "").strip() or username
+    imap_password = env.get("MAILAUTO_IMAP_PASSWORD", "") or password
+    imap_drafts_mailbox = env.get("MAILAUTO_IMAP_DRAFTS_MAILBOX", "").strip() or None
+
+    if require_imap and not imap_host:
+        raise ConfigError("MAILAUTO_IMAP_HOST (or MAILAUTO_SMTP_HOST) is required for saving drafts.")
+
     return AppConfig(
         smtp=SmtpConfig(
             host=host,
@@ -104,6 +127,14 @@ def load_config(
             username=username,
             password=password,
             security=security,
+            timeout_seconds=timeout,
+        ),
+        imap=ImapConfig(
+            host=imap_host,
+            port=imap_port,
+            username=imap_username,
+            password=imap_password,
+            drafts_mailbox=imap_drafts_mailbox,
             timeout_seconds=timeout,
         ),
         sender=SenderIdentity(
