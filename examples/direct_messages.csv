@@ -1,0 +1,3 @@
+mail id,Subject,body,attachment
+alex@example.com,December Invoice & Update,"Hi Alex,\n\nPlease find your summary attached.",examples/sample_attachment.txt
+sam@example.com,Account Notice,"Hi Sam,\n\nYour service renewal is ready.",examples/sample_attachment.txt

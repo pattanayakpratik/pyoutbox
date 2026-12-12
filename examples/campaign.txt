@@ -1,0 +1,10 @@
+Hi {{ name or "there" }},
+
+Here is your monthly product update from {{ from_name }}.
+
+Your current plan: {{ plan | default("standard") }}
+
+---
+You received this email because you opted in ({{ consent_source or "subscriber list" }}).
+Unsubscribe: {{ unsubscribe_url }}
+Questions? Reply to {{ reply_to }}.

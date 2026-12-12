@@ -1,0 +1,331 @@
+"""Batch sending orchestration with throttling, retries, and circuit breaker."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Callable, Sequence
+
+from mail_automation.db import MailDatabase
+from mail_automation.models import (
+    AppConfig,
+    DeliveryRecord,
+    Recipient,
+    SendSummary,
+    SmtpConfig,
+)
+from mail_automation.smtp_client import (
+    MailTransport,
+    SmtpDeliveryError,
+    SmtpTransport,
+    build_mime_message,
+)
+from mail_automation.templates import load_template_text, render_campaign_message
+
+TransportFactory = Callable[[SmtpConfig], MailTransport]
+ProgressCallback = Callable[[DeliveryRecord, str], None]
+
+
+class CampaignSendError(RuntimeError):
+    """Raised when pre-flight checks fail before sending begins."""
+
+
+def _record_to_recipient(record: DeliveryRecord) -> Recipient:
+    return Recipient(
+        email=record.email,
+        name=record.name,
+        consent_source=record.consent_source,
+        opted_in_at=record.opted_in_at,
+        subject=record.subject,
+        body=record.body,
+        attachments=record.attachments,
+        attributes=record.attributes,
+    )
+
+
+def _chunked(items: list[DeliveryRecord], size: int) -> list[list[DeliveryRecord]]:
+    return [items[idx : idx + size] for idx in range(0, len(items), size)]
+
+
+def _should_trip_breaker(
+    attempted: int, failed: int, min_sample: int, max_failure_rate: float
+) -> bool:
+    return attempted >= min_sample and (failed / attempted) > max_failure_rate
+
+
+def _merge_attachments(*groups: Sequence[Path | str]) -> list[Path]:
+    merged: list[Path] = []
+    seen: set[str] = set()
+    for group in groups:
+        for item in group:
+            key = str(item)
+            if key not in seen:
+                seen.add(key)
+                merged.append(Path(item))
+    return merged
+
+
+def send_test_email(
+    *,
+    config: AppConfig,
+    to_email: str,
+    subject_template: str,
+    html_template_path: Path | None,
+    text_template_path: Path | None,
+    transactional: bool = False,
+    to_name: str | None = "Test Recipient",
+    sample_subject: str | None = None,
+    sample_body: str | None = None,
+    attachments: Sequence[Path | str] = (),
+    prefix_subject: bool = True,
+    transport_factory: TransportFactory = SmtpTransport,
+) -> None:
+    """Render and send a single test email via SMTP."""
+    if not config.sender.from_email:
+        raise CampaignSendError("MAILAUTO_FROM_EMAIL must be configured.")
+    if not config.smtp.host:
+        raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
+
+    html_tpl = load_template_text(html_template_path, "HTML")
+    text_tpl = load_template_text(text_template_path, "text")
+    recipient = Recipient(
+        email=to_email.strip().lower(),
+        name=to_name,
+        consent_source="test_send",
+        subject=sample_subject,
+        body=sample_body,
+    )
+    rendered = render_campaign_message(
+        subject_template=f"[TEST] {subject_template}" if (prefix_subject and subject_template) else subject_template,
+        html_template=html_tpl,
+        text_template=text_tpl,
+        recipient=recipient,
+        sender=config.sender,
+        transactional=transactional,
+    )
+    if prefix_subject and sample_subject and not rendered.subject.startswith("[TEST] "):
+        from mail_automation.templates import RenderedMessage
+
+        rendered = RenderedMessage(
+            subject=f"[TEST] {rendered.subject}",
+            text_body=rendered.text_body,
+            html_body=rendered.html_body,
+            unsubscribe_url=rendered.unsubscribe_url,
+            unsubscribe_email=rendered.unsubscribe_email,
+        )
+    mime_msg = build_mime_message(
+        sender=config.sender,
+        recipient=recipient,
+        rendered=rendered,
+        attachments=attachments,
+    )
+    with transport_factory(config.smtp) as transport:
+        transport.send_message(mime_msg)
+
+
+def run_campaign_send(
+    *,
+    db: MailDatabase,
+    config: AppConfig,
+    campaign_id: str,
+    batch_size: int = 50,
+    batch_delay_seconds: float = 2.0,
+    per_email_delay_seconds: float = 0.0,
+    max_retries: int = 2,
+    max_failure_rate: float = 0.05,
+    min_sample_for_breaker: int = 10,
+    include_failed: bool = False,
+    dry_run: bool = False,
+    extra_attachments: Sequence[Path | str] = (),
+    transport_factory: TransportFactory = SmtpTransport,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    on_progress: ProgressCallback | None = None,
+) -> SendSummary:
+    """Execute or resume a campaign in rate-limited batches."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1.")
+    if batch_delay_seconds < 0 or per_email_delay_seconds < 0:
+        raise ValueError("Delays cannot be negative.")
+    if not (0.0 <= max_failure_rate <= 1.0):
+        raise ValueError("max_failure_rate must be between 0.0 and 1.0.")
+
+    campaign = db.get_campaign(campaign_id)
+    if campaign is None:
+        raise CampaignSendError(f"Campaign not found: {campaign_id}")
+
+    if not config.sender.from_email:
+        raise CampaignSendError("MAILAUTO_FROM_EMAIL must be configured.")
+    if not dry_run and not config.smtp.host:
+        raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
+
+    html_tpl = load_template_text(
+        Path(campaign.html_template_path) if campaign.html_template_path else None,
+        "HTML",
+    )
+    text_tpl = load_template_text(
+        Path(campaign.text_template_path) if campaign.text_template_path else None,
+        "text",
+    )
+    campaign_attachments = _merge_attachments(campaign.attachments, extra_attachments)
+    for path in campaign_attachments:
+        if not path.is_file():
+            raise CampaignSendError(f"Campaign attachment file not found: {path}")
+
+    deliveries = db.get_deliveries_to_send(campaign_id, include_failed=include_failed)
+    total_pending = len(deliveries)
+    if total_pending == 0:
+        return SendSummary(
+            campaign_id=campaign_id,
+            total_pending=0,
+            attempted=0,
+            sent=0,
+            failed=0,
+            suppressed_skipped=0,
+            paused_by_circuit_breaker=False,
+            dry_run=dry_run,
+        )
+
+    suppressed_map = db.get_suppressed_map()
+    if not dry_run:
+        db.update_campaign_status(campaign_id, "sending")
+
+    attempted = 0
+    sent = 0
+    failed = 0
+    suppressed_skipped = 0
+    paused_by_breaker = False
+
+    batches = _chunked(deliveries, batch_size)
+    for batch_index, batch in enumerate(batches):
+        if paused_by_breaker:
+            break
+
+        if dry_run:
+            for record in batch:
+                reason = suppressed_map.get(record.email)
+                if reason is not None:
+                    suppressed_skipped += 1
+                    if on_progress:
+                        on_progress(record, f"suppressed ({reason})")
+                    continue
+                recipient = _record_to_recipient(record)
+                row_attachments = _merge_attachments(campaign_attachments, record.attachments)
+                for att in row_attachments:
+                    if not att.is_file():
+                        raise CampaignSendError(f"Attachment file not found: {att}")
+                render_campaign_message(
+                    subject_template=campaign.subject_template,
+                    html_template=html_tpl,
+                    text_template=text_tpl,
+                    recipient=recipient,
+                    sender=config.sender,
+                    transactional=campaign.transactional,
+                )
+                attempted += 1
+                sent += 1
+                if on_progress:
+                    on_progress(record, "dry-run-ok")
+            continue
+
+        with transport_factory(config.smtp) as transport:
+            for item_index, record in enumerate(batch):
+                reason = suppressed_map.get(record.email)
+                if reason is not None:
+                    db.mark_delivery_suppressed(record.id, reason)
+                    suppressed_skipped += 1
+                    if on_progress:
+                        on_progress(record, f"suppressed ({reason})")
+                    continue
+
+                recipient = _record_to_recipient(record)
+                row_attachments = _merge_attachments(campaign_attachments, record.attachments)
+                try:
+                    rendered = render_campaign_message(
+                        subject_template=campaign.subject_template,
+                        html_template=html_tpl,
+                        text_template=text_tpl,
+                        recipient=recipient,
+                        sender=config.sender,
+                        transactional=campaign.transactional,
+                    )
+                    mime_msg = build_mime_message(
+                        sender=config.sender,
+                        recipient=recipient,
+                        rendered=rendered,
+                        attachments=row_attachments,
+                    )
+                except Exception as exc:
+                    db.mark_delivery_failed(record.id, str(exc))
+                    attempted += 1
+                    failed += 1
+                    if on_progress:
+                        on_progress(record, f"failed ({exc})")
+                    if _should_trip_breaker(
+                        attempted, failed, min_sample_for_breaker, max_failure_rate
+                    ):
+                        paused_by_breaker = True
+                        break
+                    continue
+
+                last_err: str | None = None
+                delivered = False
+                for attempt in range(max_retries + 1):
+                    try:
+                        transport.send_message(mime_msg)
+                        delivered = True
+                        break
+                    except SmtpDeliveryError as exc:
+                        last_err = str(exc)
+                        if not exc.transient or attempt >= max_retries:
+                            break
+                        sleep_fn(min(2.0 ** attempt, 8.0))
+                    except Exception as exc:
+                        last_err = str(exc)
+                        break
+
+                attempted += 1
+                if delivered:
+                    db.mark_delivery_sent(record.id)
+                    sent += 1
+                    if on_progress:
+                        on_progress(record, "sent")
+                else:
+                    db.mark_delivery_failed(record.id, last_err or "Unknown SMTP error")
+                    failed += 1
+                    if on_progress:
+                        on_progress(record, f"failed ({last_err})")
+
+                if _should_trip_breaker(
+                    attempted, failed, min_sample_for_breaker, max_failure_rate
+                ):
+                    paused_by_breaker = True
+                    break
+
+                if per_email_delay_seconds > 0 and item_index < len(batch) - 1:
+                    sleep_fn(per_email_delay_seconds)
+
+        if (
+            not paused_by_breaker
+            and batch_delay_seconds > 0
+            and batch_index < len(batches) - 1
+        ):
+            sleep_fn(batch_delay_seconds)
+
+    if not dry_run:
+        if paused_by_breaker:
+            db.update_campaign_status(campaign_id, "paused")
+        else:
+            stats = db.get_campaign_stats(campaign_id)
+            next_status = "completed" if stats["pending"] == 0 else "paused"
+            db.update_campaign_status(campaign_id, next_status)
+
+    return SendSummary(
+        campaign_id=campaign_id,
+        total_pending=total_pending,
+        attempted=attempted,
+        sent=sent,
+        failed=failed,
+        suppressed_skipped=suppressed_skipped,
+        paused_by_circuit_breaker=paused_by_breaker,
+        dry_run=dry_run,
+    )

@@ -1,0 +1,236 @@
+"""Tests for batch sending, retries, circuit breaker, dry-run, and test-send."""
+
+from __future__ import annotations
+
+from email.message import EmailMessage
+from pathlib import Path
+
+from mail_automation.db import MailDatabase
+from mail_automation.models import AppConfig, Recipient, SenderIdentity, SmtpConfig
+from mail_automation.sender import run_campaign_send, send_test_email
+from mail_automation.smtp_client import SmtpDeliveryError
+
+
+class FakeTransport:
+    """In-memory mock MailTransport recording sent messages and simulating errors."""
+
+    sessions_opened = 0
+    sent_messages: list[EmailMessage] = []
+
+    def __init__(
+        self,
+        smtp_config: SmtpConfig,
+        *,
+        fail_map: dict[str, list[SmtpDeliveryError]] | None = None,
+    ) -> None:
+        self.smtp_config = smtp_config
+        self.fail_map = fail_map or {}
+
+    def __enter__(self) -> "FakeTransport":
+        type(self).sessions_opened += 1
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        return None
+
+    def send_message(self, message: EmailMessage) -> None:
+        to_addr = str(message["To"])
+        for target, queue in self.fail_map.items():
+            if target in to_addr and queue:
+                raise queue.pop(0)
+        type(self).sent_messages.append(message)
+
+
+def _config(tmp_path: Path) -> AppConfig:
+    return AppConfig(
+        smtp=SmtpConfig(host="smtp.example.com", port=587, username="u", password="p"),
+        sender=SenderIdentity(
+            from_name="Sender",
+            from_email="news@example.com",
+            reply_to="reply@example.com",
+            unsubscribe_url="https://example.com/unsub?e={{email}}",
+            unsubscribe_email="unsub@example.com",
+        ),
+        db_path=tmp_path / "mail.db",
+    )
+
+
+def _setup_campaign(tmp_path: Path, count: int) -> tuple[MailDatabase, AppConfig]:
+    cfg = _config(tmp_path)
+    tpl = tmp_path / "body.txt"
+    tpl.write_text("Hi {{ name or email }},\nUnsubscribe: {{ unsubscribe_url }}", encoding="utf-8")
+
+    db = MailDatabase(cfg.db_path)
+    db.init_schema()
+    db.create_campaign(
+        campaign_id="c1",
+        name="Test Campaign",
+        subject_template="Update for {{ email }}",
+        text_template_path=str(tpl),
+    )
+    db.add_recipients(
+        "c1",
+        [Recipient(email=f"u{i}@example.com", name=f"User {i}") for i in range(count)],
+    )
+    return db, cfg
+
+
+def test_batch_send_reuses_connection_skips_suppressed_and_resumes(tmp_path: Path) -> None:
+    FakeTransport.sessions_opened = 0
+    FakeTransport.sent_messages = []
+
+    db, cfg = _setup_campaign(tmp_path, 5)
+    db.add_suppression("u2@example.com", "unsubscribed")
+
+    fail_map = {
+        "u1@example.com": [SmtpDeliveryError("421 try again", transient=True)],
+    }
+
+    summary = run_campaign_send(
+        db=db,
+        config=cfg,
+        campaign_id="c1",
+        batch_size=2,
+        batch_delay_seconds=0.1,
+        max_retries=1,
+        transport_factory=lambda s: FakeTransport(s, fail_map=fail_map),
+        sleep_fn=lambda _: None,
+    )
+
+    assert summary.total_pending == 5
+    assert summary.suppressed_skipped == 1
+    assert summary.sent == 4
+    assert summary.failed == 0
+    assert FakeTransport.sessions_opened == 3  # 5 items in batch_size=2 -> 3 batches
+    assert len(FakeTransport.sent_messages) == 4
+
+    # Re-running does not double-send already delivered recipients
+    resumed = run_campaign_send(
+        db=db,
+        config=cfg,
+        campaign_id="c1",
+        transport_factory=lambda s: FakeTransport(s),
+        sleep_fn=lambda _: None,
+    )
+    assert resumed.total_pending == 0
+    assert len(FakeTransport.sent_messages) == 4
+
+
+def test_circuit_breaker_pauses_on_high_failure_rate(tmp_path: Path) -> None:
+    FakeTransport.sessions_opened = 0
+    FakeTransport.sent_messages = []
+
+    db, cfg = _setup_campaign(tmp_path, 6)
+    fail_map = {
+        f"u{i}@example.com": [SmtpDeliveryError("550 bounced", transient=False)]
+        for i in range(6)
+    }
+
+    summary = run_campaign_send(
+        db=db,
+        config=cfg,
+        campaign_id="c1",
+        batch_size=10,
+        max_failure_rate=0.25,
+        min_sample_for_breaker=3,
+        transport_factory=lambda s: FakeTransport(s, fail_map=fail_map),
+        sleep_fn=lambda _: None,
+    )
+
+    assert summary.paused_by_circuit_breaker is True
+    assert summary.attempted == 3
+    assert summary.failed == 3
+    camp = db.get_campaign("c1")
+    assert camp is not None and camp.status == "paused"
+    stats = db.get_campaign_stats("c1")
+    assert stats["pending"] == 3
+
+
+def test_dry_run_does_not_open_smtp_or_mutate_db(tmp_path: Path) -> None:
+    FakeTransport.sessions_opened = 0
+    FakeTransport.sent_messages = []
+    db, cfg = _setup_campaign(tmp_path, 3)
+
+    summary = run_campaign_send(
+        db=db,
+        config=cfg,
+        campaign_id="c1",
+        dry_run=True,
+        transport_factory=lambda s: FakeTransport(s),
+    )
+    assert summary.dry_run is True
+    assert summary.sent == 3
+    assert FakeTransport.sessions_opened == 0
+    assert db.get_campaign_stats("c1")["pending"] == 3
+
+
+def test_send_test_email_adds_prefix_and_unsubscribe_headers(tmp_path: Path) -> None:
+    FakeTransport.sessions_opened = 0
+    FakeTransport.sent_messages = []
+    cfg = _config(tmp_path)
+    tpl = tmp_path / "msg.txt"
+    tpl.write_text("Hello! Unsubscribe: {{ unsubscribe_url }}", encoding="utf-8")
+
+    send_test_email(
+        config=cfg,
+        to_email="qa@example.com",
+        subject_template="Monthly News",
+        html_template_path=None,
+        text_template_path=tpl,
+        transport_factory=lambda s: FakeTransport(s),
+    )
+
+    assert len(FakeTransport.sent_messages) == 1
+    msg = FakeTransport.sent_messages[0]
+    assert msg["Subject"] == "[TEST] Monthly News"
+    assert "mailto:unsub@example.com" in msg["List-Unsubscribe"]
+    assert "https://example.com/unsub?e=qa@example.com" in msg["List-Unsubscribe"]
+    assert msg["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+
+
+def test_send_per_row_subject_body_and_attachments(tmp_path: Path) -> None:
+    FakeTransport.sessions_opened = 0
+    FakeTransport.sent_messages = []
+
+    cfg = _config(tmp_path)
+    global_att = tmp_path / "terms.txt"
+    global_att.write_text("Terms and conditions", encoding="utf-8")
+    row_att = tmp_path / "receipt.pdf"
+    row_att.write_bytes(b"%PDF-1.4 receipt")
+
+    db = MailDatabase(cfg.db_path)
+    db.init_schema()
+    db.create_campaign(
+        campaign_id="direct-1",
+        name="Direct CSV",
+        transactional=True,
+        attachments=(str(global_att),),
+    )
+    db.add_recipients(
+        "direct-1",
+        [
+            Recipient(
+                email="buyer@example.com",
+                subject="Your Receipt",
+                body="Thank you for your purchase.",
+                attachments=(str(row_att),),
+            )
+        ],
+    )
+
+    summary = run_campaign_send(
+        db=db,
+        config=cfg,
+        campaign_id="direct-1",
+        transport_factory=lambda s: FakeTransport(s),
+        sleep_fn=lambda _: None,
+    )
+    assert summary.sent == 1
+    assert len(FakeTransport.sent_messages) == 1
+    msg = FakeTransport.sent_messages[0]
+    assert msg["Subject"] == "Your Receipt"
+    attached = [(part.get_filename(), part.get_payload(decode=True)) for part in msg.iter_attachments()]
+    assert attached == [
+        ("terms.txt", b"Terms and conditions"),
+        ("receipt.pdf", b"%PDF-1.4 receipt"),
+    ]

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <body>
+    <p>Hi {{ name or "there" }},</p>
+    <p>Here is your monthly product update from {{ from_name }}.</p>
+    <p>Your current plan: <strong>{{ plan | default("standard") }}</strong></p>
+    <hr />
+    <p style="font-size: 12px; color: #666;">
+      You received this email because you opted in ({{ consent_source or "subscriber list" }}).
+      <br />
+      <a href="{{ unsubscribe_url }}">Unsubscribe</a> or reply to {{ reply_to }}.
+    </p>
+  </body>
+</html>

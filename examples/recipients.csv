@@ -1,0 +1,5 @@
+email,name,consent_source,opted_in_at,plan
+alex@example.com,Alex Rivera,website_signup,2026-01-15T10:00:00Z,pro
+sam@example.com,Sam Patel,newsletter_form,2026-02-02T14:30:00Z,starter
+ALEX@example.com,Alex Duplicate,website_signup,2026-01-15T10:00:00Z,pro
+invalid-email,Bad Row,website_signup,2026-01-15T10:00:00Z,free

@@ -1,0 +1,694 @@
+"""Typer CLI for the responsible opt-in bulk email sender."""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from mail_automation import __version__
+from mail_automation.config import ConfigError, load_config
+from mail_automation.db import MailDatabase
+from mail_automation.models import AppConfig, Recipient, SuppressionReason
+from mail_automation.recipients import (
+    RecipientImportError,
+    export_recipients,
+    load_recipients,
+    normalize_email,
+)
+from mail_automation.sender import CampaignSendError, run_campaign_send, send_test_email
+from mail_automation.templates import (
+    CampaignTemplateError,
+    load_template_text,
+    render_campaign_message,
+)
+
+app = typer.Typer(
+    name="mailauto",
+    help="Responsible opt-in bulk email sender CLI over standard SMTP.",
+    no_args_is_help=True,
+)
+suppress_app = typer.Typer(
+    name="suppress",
+    help="Manage unsubscribed, bounced, and complained email addresses.",
+    no_args_is_help=True,
+)
+app.add_typer(suppress_app, name="suppress")
+
+console = Console()
+err_console = Console(stderr=True)
+
+
+def _load_app_config(
+    *,
+    env_file: Path | None = None,
+    db_path: Path | None = None,
+    require_smtp: bool = False,
+    require_sender: bool = False,
+) -> AppConfig:
+    try:
+        return load_config(
+            env_file=env_file,
+            db_path_override=db_path,
+            require_smtp=require_smtp,
+            require_sender=require_sender,
+        )
+    except ConfigError as exc:
+        err_console.print(f"[red]Configuration error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+def _open_db(config: AppConfig) -> MailDatabase:
+    db = MailDatabase(config.db_path)
+    db.init_schema()
+    return db
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        help="Show CLI version and exit.",
+        is_eager=True,
+    ),
+) -> None:
+    """Opt-in bulk email sender CLI."""
+    if version:
+        console.print(f"mailauto {__version__}")
+        raise typer.Exit()
+
+
+@app.command()
+def init(
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+    write_env: bool = typer.Option(
+        False, "--write-env", help="Create a starter .env file if missing."
+    ),
+) -> None:
+    """Initialize the local SQLite database and optional .env template."""
+    config = _load_app_config(env_file=env_file, db_path=db_path)
+    db = _open_db(config)
+
+    if write_env:
+        target_env = env_file or Path(".env")
+        if target_env.exists():
+            console.print(f"[yellow].env already exists:[/yellow] {target_env}")
+        else:
+            example = Path(".env.example")
+            if example.exists():
+                target_env.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+            else:
+                target_env.write_text(
+                    "MAILAUTO_SMTP_HOST=smtp.example.com\n"
+                    "MAILAUTO_SMTP_PORT=587\n"
+                    "MAILAUTO_SMTP_USERNAME=\n"
+                    "MAILAUTO_SMTP_PASSWORD=\n"
+                    "MAILAUTO_SMTP_SECURITY=starttls\n"
+                    "MAILAUTO_FROM_NAME=Your Organization\n"
+                    "MAILAUTO_FROM_EMAIL=newsletter@example.com\n"
+                    "MAILAUTO_UNSUBSCRIBE_URL=https://example.com/unsubscribe?email={{email}}\n",
+                    encoding="utf-8",
+                )
+            console.print(f"[green]Created starter env file:[/green] {target_env}")
+
+    console.print(f"[green]Database initialized:[/green] {db.db_path}")
+
+
+@app.command("import-list")
+def import_list(
+    file: Path = typer.Argument(..., help="Path to CSV or JSON recipient file."),
+    campaign: Optional[str] = typer.Option(
+        None, "--campaign", "-c", help="Campaign ID to create or append recipients to."
+    ),
+    name: Optional[str] = typer.Option(None, "--name", help="Human-readable campaign name."),
+    subject: Optional[str] = typer.Option(None, "--subject", help="Jinja2 subject template."),
+    html: Optional[Path] = typer.Option(None, "--html", help="Path to HTML template."),
+    text: Optional[Path] = typer.Option(None, "--text", help="Path to plain-text template."),
+    transactional: bool = typer.Option(
+        False,
+        "--transactional",
+        help="Mark as transactional/service update (does not require unsubscribe footer).",
+    ),
+    approved_by: Optional[str] = typer.Option(
+        None, "--approved-by", help="Reviewer/approver name for audit records."
+    ),
+    attach: Optional[list[Path]] = typer.Option(
+        None, "--attach", "-a", help="Campaign-wide attachment file path (repeatable)."
+    ),
+    out: Optional[Path] = typer.Option(
+        None, "--out", help="Optional path to export cleaned/deduplicated recipients (.csv/.json)."
+    ),
+    require_consent: bool = typer.Option(
+        False,
+        "--require-consent",
+        help="Reject rows missing consent_source or opted_in_at.",
+    ),
+    check_mx: bool = typer.Option(
+        False, "--check-mx", help="Verify domain MX records (requires dnspython)."
+    ),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Validate, deduplicate, and filter an opt-in recipient list."""
+    config = _load_app_config(env_file=env_file, db_path=db_path)
+    db = _open_db(config)
+    suppressed = set(db.get_suppressed_map().keys())
+
+    try:
+        report = load_recipients(
+            file,
+            suppressed_emails=suppressed,
+            require_consent=require_consent,
+            check_mx=check_mx,
+        )
+    except RecipientImportError as exc:
+        err_console.print(f"[red]Import failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title="Recipient Import Summary")
+    table.add_column("Metric", style="bold")
+    table.add_column("Count", justify="right")
+    table.add_row("Total rows", str(report.total_rows))
+    table.add_row("Valid & eligible", f"[green]{len(report.valid)}[/green]")
+    table.add_row("Invalid", f"[red]{len(report.invalid_rows)}[/red]")
+    table.add_row("Duplicates removed", str(report.duplicate_count))
+    table.add_row("Suppressed skipped", str(report.suppressed_count))
+    console.print(table)
+
+    if report.invalid_rows:
+        err_table = Table(title="Invalid Rows (first 10)")
+        err_table.add_column("Row")
+        err_table.add_column("Email")
+        err_table.add_column("Reason")
+        for item in report.invalid_rows[:10]:
+            err_table.add_row(item["row"], item["email"], item["reason"])
+        console.print(err_table)
+
+    if out is not None:
+        exported = export_recipients(report.valid, out)
+        console.print(f"[green]Exported {exported} valid recipients to[/green] {out}")
+
+    if campaign is not None:
+        existing = db.get_campaign(campaign)
+        if existing is None:
+            has_row_subjects = bool(report.valid) and all(r.subject for r in report.valid)
+            has_row_bodies = bool(report.valid) and all(r.body for r in report.valid)
+
+            if not subject and not has_row_subjects:
+                err_console.print(
+                    "[red]Creating a new campaign requires --subject or a 'subject' column in every row.[/red]"
+                )
+                raise typer.Exit(code=1)
+            if html is None and text is None and not has_row_bodies:
+                err_console.print(
+                    "[red]Creating a new campaign requires --html/--text templates or a 'body' column in every row.[/red]"
+                )
+                raise typer.Exit(code=1)
+            if html is not None and not html.exists():
+                err_console.print(f"[red]HTML template not found:[/red] {html}")
+                raise typer.Exit(code=1)
+            if text is not None and not text.exists():
+                err_console.print(f"[red]Text template not found:[/red] {text}")
+                raise typer.Exit(code=1)
+            for att_path in attach or []:
+                if not att_path.is_file():
+                    err_console.print(f"[red]Attachment file not found:[/red] {att_path}")
+                    raise typer.Exit(code=1)
+
+            db.create_campaign(
+                campaign_id=campaign,
+                name=name or campaign,
+                subject_template=subject or "",
+                html_template_path=str(html) if html else None,
+                text_template_path=str(text) if text else None,
+                transactional=transactional,
+                approved_by=approved_by,
+                attachments=tuple(str(p) for p in (attach or [])),
+            )
+            console.print(f"[green]Created campaign:[/green] {campaign}")
+
+        inserted = db.add_recipients(campaign, report.valid)
+        console.print(
+            f"[green]Queued {inserted} new recipients into campaign '{campaign}'[/green]"
+        )
+
+
+@app.command()
+def preview(
+    campaign: Optional[str] = typer.Option(None, "--campaign", "-c", help="Existing campaign ID."),
+    recipients_file: Optional[Path] = typer.Option(
+        None, "--recipients", "-r", help="CSV/JSON recipient list for sample and counts."
+    ),
+    subject: Optional[str] = typer.Option(None, "--subject", help="Jinja2 subject template."),
+    html: Optional[Path] = typer.Option(None, "--html", help="Path to HTML template."),
+    text: Optional[Path] = typer.Option(None, "--text", help="Path to plain-text template."),
+    attach: Optional[list[Path]] = typer.Option(
+        None, "--attach", "-a", help="Attachment file path (repeatable)."
+    ),
+    transactional: bool = typer.Option(False, "--transactional", help="Transactional mode."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Preview rendered email content, compliance checks, and recipient count."""
+    config = _load_app_config(env_file=env_file, db_path=db_path, require_sender=True)
+    db = _open_db(config)
+
+    sample_recipient = Recipient(
+        email="alex@example.com",
+        name="Alex Rivera",
+        consent_source="website_signup",
+        opted_in_at="2026-01-15T10:00:00Z",
+    )
+
+    sample_attachments: list[str] = [str(p) for p in (attach or [])]
+
+    if campaign is not None:
+        camp = db.get_campaign(campaign)
+        if camp is None:
+            err_console.print(f"[red]Campaign not found:[/red] {campaign}")
+            raise typer.Exit(code=1)
+        subject_tpl = subject or camp.subject_template
+        html_path = html or (Path(camp.html_template_path) if camp.html_template_path else None)
+        text_path = text or (Path(camp.text_template_path) if camp.text_template_path else None)
+        is_transactional = transactional or camp.transactional
+        stats = db.get_campaign_stats(campaign)
+        eligible_count = stats["pending"]
+        sample_attachments = list(dict.fromkeys([*camp.attachments, *sample_attachments]))
+        deliveries = db.get_deliveries_to_send(campaign)
+        if deliveries:
+            first = deliveries[0]
+            sample_recipient = Recipient(
+                email=first.email,
+                name=first.name,
+                consent_source=first.consent_source,
+                opted_in_at=first.opted_in_at,
+                subject=first.subject,
+                body=first.body,
+                attachments=first.attachments,
+                attributes=first.attributes,
+            )
+            sample_attachments = list(
+                dict.fromkeys([*sample_attachments, *first.attachments])
+            )
+    else:
+        subject_tpl = subject or ""
+        html_path = html
+        text_path = text
+        is_transactional = transactional
+        eligible_count = 1
+        if recipients_file is not None:
+            suppressed = set(db.get_suppressed_map().keys())
+            report = load_recipients(recipients_file, suppressed_emails=suppressed)
+            eligible_count = len(report.valid)
+            if report.valid:
+                sample_recipient = report.valid[0]
+                sample_attachments = list(
+                    dict.fromkeys([*sample_attachments, *sample_recipient.attachments])
+                )
+        if not subject_tpl and not sample_recipient.subject:
+            err_console.print("[red]Provide --campaign, --subject, or a CSV with a 'subject' column.[/red]")
+            raise typer.Exit(code=1)
+
+    try:
+        html_tpl = load_template_text(html_path, "HTML")
+        text_tpl = load_template_text(text_path, "text")
+        rendered = render_campaign_message(
+            subject_template=subject_tpl,
+            html_template=html_tpl,
+            text_template=text_tpl,
+            recipient=sample_recipient,
+            sender=config.sender,
+            transactional=is_transactional,
+        )
+    except CampaignTemplateError as exc:
+        err_console.print(f"[red]Preview / compliance check failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    header_info = (
+        f"[bold]From:[/bold] {config.sender.from_name} <{config.sender.from_email}>\n"
+        f"[bold]To (sample):[/bold] {sample_recipient.name or ''} <{sample_recipient.email}>\n"
+        f"[bold]Subject:[/bold] {rendered.subject}\n"
+        f"[bold]Eligible recipients:[/bold] {eligible_count}\n"
+        f"[bold]Attachments (sample):[/bold] {', '.join(sample_attachments) if sample_attachments else 'None'}\n"
+        f"[bold]Unsubscribe URL:[/bold] {rendered.unsubscribe_url or 'N/A'}\n"
+        f"[bold]Unsubscribe Email:[/bold] {rendered.unsubscribe_email or 'N/A'}"
+    )
+    console.print(Panel(header_info, title="Email Preview", border_style="cyan"))
+    console.print(Panel(rendered.text_body, title="Plain-Text Body"))
+    if rendered.html_body:
+        snippet = rendered.html_body[:800] + (
+            "\n... [truncated]" if len(rendered.html_body) > 800 else ""
+        )
+        console.print(Panel(snippet, title="HTML Body (snippet)"))
+
+
+@app.command("test-send")
+def test_send(
+    to: str = typer.Option(..., "--to", help="Destination email address for the test send."),
+    campaign: Optional[str] = typer.Option(None, "--campaign", "-c", help="Existing campaign ID."),
+    subject: Optional[str] = typer.Option(None, "--subject", help="Jinja2 subject template."),
+    html: Optional[Path] = typer.Option(None, "--html", help="Path to HTML template."),
+    text: Optional[Path] = typer.Option(None, "--text", help="Path to plain-text template."),
+    attach: Optional[list[Path]] = typer.Option(
+        None, "--attach", "-a", help="Attachment file path (repeatable)."
+    ),
+    transactional: bool = typer.Option(False, "--transactional", help="Transactional mode."),
+    no_prefix: bool = typer.Option(False, "--no-prefix", help="Omit [TEST] subject prefix."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Send a single test message via SMTP before running a bulk send."""
+    config = _load_app_config(
+        env_file=env_file, db_path=db_path, require_smtp=True, require_sender=True
+    )
+
+    sample_subject: str | None = None
+    sample_body: str | None = None
+    resolved_attachments: list[str] = [str(p) for p in (attach or [])]
+
+    if campaign is not None:
+        db = _open_db(config)
+        camp = db.get_campaign(campaign)
+        if camp is None:
+            err_console.print(f"[red]Campaign not found:[/red] {campaign}")
+            raise typer.Exit(code=1)
+        subject_tpl = subject or camp.subject_template
+        html_path = html or (Path(camp.html_template_path) if camp.html_template_path else None)
+        text_path = text or (Path(camp.text_template_path) if camp.text_template_path else None)
+        is_transactional = transactional or camp.transactional
+        resolved_attachments = list(dict.fromkeys([*camp.attachments, *resolved_attachments]))
+        deliveries = db.get_deliveries_to_send(campaign)
+        if deliveries:
+            first = deliveries[0]
+            sample_subject = first.subject
+            sample_body = first.body
+            resolved_attachments = list(
+                dict.fromkeys([*resolved_attachments, *first.attachments])
+            )
+    else:
+        if not subject:
+            err_console.print("[red]Provide either --campaign or --subject.[/red]")
+            raise typer.Exit(code=1)
+        subject_tpl = subject
+        html_path = html
+        text_path = text
+        is_transactional = transactional
+
+    try:
+        send_test_email(
+            config=config,
+            to_email=to,
+            subject_template=subject_tpl,
+            html_template_path=html_path,
+            text_template_path=text_path,
+            transactional=is_transactional,
+            sample_subject=sample_subject,
+            sample_body=sample_body,
+            attachments=resolved_attachments,
+            prefix_subject=not no_prefix,
+        )
+    except (CampaignSendError, CampaignTemplateError, Exception) as exc:
+        err_console.print(f"[red]Test send failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Test email sent successfully to[/green] {to}")
+
+
+@app.command()
+def send(
+    campaign: str = typer.Option(..., "--campaign", "-c", help="Campaign ID to send."),
+    batch_size: int = typer.Option(50, "--batch-size", help="Messages per SMTP batch."),
+    batch_delay: float = typer.Option(2.0, "--batch-delay", help="Seconds to pause between batches."),
+    email_delay: float = typer.Option(0.0, "--email-delay", help="Seconds to pause between emails."),
+    max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient SMTP errors."),
+    max_failure_rate: float = typer.Option(
+        0.05, "--max-failure-rate", help="Pause campaign if failure ratio exceeds this threshold."
+    ),
+    min_sample: int = typer.Option(
+        10, "--min-sample", help="Minimum attempted sends before circuit breaker evaluates."
+    ),
+    retry_failed: bool = typer.Option(
+        False, "--retry-failed", help="Include previously failed deliveries."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Render & validate without connecting to SMTP or updating DB."
+    ),
+    attach: Optional[list[Path]] = typer.Option(
+        None, "--attach", "-a", help="Additional attachment file path (repeatable)."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Send or resume a campaign in rate-limited batches."""
+    config = _load_app_config(
+        env_file=env_file,
+        db_path=db_path,
+        require_smtp=not dry_run,
+        require_sender=True,
+    )
+    db = _open_db(config)
+    camp = db.get_campaign(campaign)
+    if camp is None:
+        err_console.print(f"[red]Campaign not found:[/red] {campaign}")
+        raise typer.Exit(code=1)
+
+    pending = db.get_deliveries_to_send(campaign, include_failed=retry_failed)
+    if not pending:
+        console.print(f"[yellow]No pending recipients to send for campaign '{campaign}'.[/yellow]")
+        raise typer.Exit(code=0)
+
+    if not dry_run and not yes:
+        confirmed = typer.confirm(
+            f"Send campaign '{campaign}' ({camp.name}) to {len(pending)} recipients "
+            f"from {config.sender.from_email}?"
+        )
+        if not confirmed:
+            console.print("[yellow]Send cancelled.[/yellow]")
+            raise typer.Exit(code=0)
+
+    try:
+        summary = run_campaign_send(
+            db=db,
+            config=config,
+            campaign_id=campaign,
+            batch_size=batch_size,
+            batch_delay_seconds=batch_delay,
+            per_email_delay_seconds=email_delay,
+            max_retries=max_retries,
+            max_failure_rate=max_failure_rate,
+            min_sample_for_breaker=min_sample,
+            include_failed=retry_failed,
+            dry_run=dry_run,
+            extra_attachments=attach or (),
+        )
+    except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
+        err_console.print(f"[red]Send failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Campaign Send Summary ({campaign})")
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+    table.add_row("Dry run", str(summary.dry_run))
+    table.add_row("Pending at start", str(summary.total_pending))
+    table.add_row("Attempted", str(summary.attempted))
+    table.add_row("Sent", f"[green]{summary.sent}[/green]")
+    table.add_row("Failed", f"[red]{summary.failed}[/red]")
+    table.add_row("Suppressed skipped", str(summary.suppressed_skipped))
+    table.add_row("Paused by circuit breaker", str(summary.paused_by_circuit_breaker))
+    console.print(table)
+
+    if summary.paused_by_circuit_breaker:
+        err_console.print(
+            "[yellow]Campaign paused automatically because the failure rate exceeded "
+            f"{max_failure_rate:.0%}. Inspect failures with 'mailauto status --campaign {campaign}'.[/yellow]"
+        )
+        raise typer.Exit(code=2)
+
+
+@app.command()
+def status(
+    campaign: Optional[str] = typer.Option(
+        None, "--campaign", "-c", help="Campaign ID (omit to list all campaigns)."
+    ),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """View campaign status and delivery metrics."""
+    config = _load_app_config(env_file=env_file, db_path=db_path)
+    db = _open_db(config)
+
+    if campaign is None:
+        campaigns = db.list_campaigns()
+        if not campaigns:
+            console.print("[yellow]No campaigns found.[/yellow]")
+            return
+        table = Table(title="Campaigns")
+        table.add_column("ID", style="cyan")
+        table.add_column("Name")
+        table.add_column("Status")
+        table.add_column("Sent", justify="right")
+        table.add_column("Pending", justify="right")
+        table.add_column("Failed", justify="right")
+        table.add_column("Created")
+        for camp in campaigns:
+            stats = db.get_campaign_stats(camp.id)
+            table.add_row(
+                camp.id,
+                camp.name,
+                camp.status,
+                str(stats["sent"]),
+                str(stats["pending"]),
+                str(stats["failed"]),
+                camp.created_at,
+            )
+        console.print(table)
+        return
+
+    camp = db.get_campaign(campaign)
+    if camp is None:
+        err_console.print(f"[red]Campaign not found:[/red] {campaign}")
+        raise typer.Exit(code=1)
+
+    stats = db.get_campaign_stats(campaign)
+    table = Table(title=f"Campaign Status: {camp.id} ({camp.status})")
+    table.add_column("Metric", style="bold")
+    table.add_column("Count", justify="right")
+    table.add_row("Total queued", str(stats["total"]))
+    table.add_row("Pending", str(stats["pending"]))
+    table.add_row("Sent", f"[green]{stats['sent']}[/green]")
+    table.add_row("Failed", f"[red]{stats['failed']}[/red]")
+    table.add_row("Suppressed", str(stats["suppressed"]))
+    console.print(table)
+
+    failures = db.get_recent_failures(campaign)
+    if failures:
+        fail_table = Table(title="Recent Failures")
+        fail_table.add_column("Email")
+        fail_table.add_column("Attempts", justify="right")
+        fail_table.add_column("Error")
+        for rec in failures:
+            fail_table.add_row(rec.email, str(rec.attempts), rec.last_error or "")
+        console.print(fail_table)
+
+
+@suppress_app.command("add")
+def suppress_add(
+    email: str = typer.Argument(..., help="Email address to suppress."),
+    reason: SuppressionReason = typer.Option(
+        "unsubscribed", "--reason", "-r", help="Reason: unsubscribed, bounced, complained, manual."
+    ),
+    source: Optional[str] = typer.Option(None, "--source", help="Source note or ticket ID."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Add an email address to the suppression list."""
+    config = _load_app_config(env_file=env_file, db_path=db_path)
+    db = _open_db(config)
+    db.add_suppression(email, reason, source=source)
+    console.print(f"[green]Suppressed {normalize_email(email)} ({reason})[/green]")
+
+
+@suppress_app.command("remove")
+def suppress_remove(
+    email: str = typer.Argument(..., help="Email address to remove from suppressions."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Remove an email address from the suppression list."""
+    config = _load_app_config(env_file=env_file, db_path=db_path)
+    db = _open_db(config)
+    if db.remove_suppression(email):
+        console.print(f"[green]Removed {normalize_email(email)} from suppression list.[/green]")
+    else:
+        console.print(f"[yellow]{normalize_email(email)} was not on the suppression list.[/yellow]")
+
+
+@suppress_app.command("list")
+def suppress_list(
+    reason: Optional[SuppressionReason] = typer.Option(
+        None, "--reason", "-r", help="Filter by reason."
+    ),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """List suppressed email addresses."""
+    config = _load_app_config(env_file=env_file, db_path=db_path)
+    db = _open_db(config)
+    entries = db.list_suppressions(reason=reason)
+    if not entries:
+        console.print("[yellow]Suppression list is empty.[/yellow]")
+        return
+
+    table = Table(title="Suppression List")
+    table.add_column("Email")
+    table.add_column("Reason")
+    table.add_column("Source")
+    table.add_column("Created")
+    for entry in entries:
+        table.add_row(entry.email, entry.reason, entry.source or "", entry.created_at)
+    console.print(table)
+
+
+@suppress_app.command("import-file")
+def suppress_import_file(
+    file: Path = typer.Argument(..., help="CSV, JSON, or newline-delimited TXT file of emails."),
+    reason: SuppressionReason = typer.Option(
+        "bounced", "--reason", "-r", help="Default reason when not present in file."
+    ),
+    source: Optional[str] = typer.Option(None, "--source", help="Source label for imported rows."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Bulk import bounces, complaints, or unsubscribes into the suppression list."""
+    if not file.exists():
+        err_console.print(f"[red]File not found:[/red] {file}")
+        raise typer.Exit(code=1)
+
+    config = _load_app_config(env_file=env_file, db_path=db_path)
+    db = _open_db(config)
+    valid_reasons = {"unsubscribed", "bounced", "complained", "manual"}
+    entries: list[tuple[str, SuppressionReason, str | None]] = []
+
+    suffix = file.suffix.lower()
+    if suffix == ".csv":
+        with file.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                norm = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+                addr = norm.get("email", "")
+                row_reason = norm.get("reason", "").lower()
+                resolved: SuppressionReason = (
+                    row_reason if row_reason in valid_reasons else reason  # type: ignore[assignment]
+                )
+                if addr:
+                    entries.append((addr, resolved, norm.get("source") or source or file.name))
+    elif suffix == ".json":
+        payload = json.loads(file.read_text(encoding="utf-8"))
+        for item in payload:
+            if isinstance(item, str):
+                entries.append((item, reason, source or file.name))
+            elif isinstance(item, dict) and item.get("email"):
+                row_reason = str(item.get("reason", "")).lower()
+                resolved = (
+                    row_reason if row_reason in valid_reasons else reason  # type: ignore[assignment]
+                )
+                entries.append(
+                    (str(item["email"]), resolved, item.get("source") or source or file.name)
+                )
+    else:
+        for line in file.read_text(encoding="utf-8").splitlines():
+            addr = line.strip()
+            if addr and not addr.startswith("#"):
+                entries.append((addr, reason, source or file.name))
+
+    count = db.add_suppressions_bulk(entries)
+    console.print(f"[green]Imported {count} suppression records.[/green]")
