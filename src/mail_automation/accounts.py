@@ -186,21 +186,22 @@ def upsert_account(
     profile: AccountProfile,
     *,
     set_default: bool = False,
-    path: Path = DEFAULT_ACCOUNTS_PATH,
+    path: Path | None = None,
 ) -> None:
     """Save or update an account profile."""
-    store = _read_store(path)
+    target_path = path or DEFAULT_ACCOUNTS_PATH
+    store = _read_store(target_path)
     store["accounts"][profile.name] = profile.to_dict()
     if set_default or not store.get("default"):
         store["default"] = profile.name
-    _write_store(path, store)
+    _write_store(target_path, store)
 
 
 def list_accounts(
-    path: Path = DEFAULT_ACCOUNTS_PATH,
+    path: Path | None = None,
 ) -> tuple[str | None, list[AccountProfile]]:
     """Return (default_name, profiles)."""
-    store = _read_store(path)
+    store = _read_store(path or DEFAULT_ACCOUNTS_PATH)
     default_name = store.get("default")
     profiles = [
         AccountProfile.from_dict(name, raw)
@@ -212,10 +213,10 @@ def list_accounts(
 def get_account(
     name: str | None = None,
     *,
-    path: Path = DEFAULT_ACCOUNTS_PATH,
+    path: Path | None = None,
 ) -> AccountProfile | None:
     """Fetch a named account profile, or the default account if name is None."""
-    store = _read_store(path)
+    store = _read_store(path or DEFAULT_ACCOUNTS_PATH)
     accounts = store.get("accounts", {})
     target = name or store.get("default")
     if not target:
@@ -227,23 +228,25 @@ def get_account(
     return AccountProfile.from_dict(target, accounts[target])
 
 
-def set_default_account(name: str, *, path: Path = DEFAULT_ACCOUNTS_PATH) -> None:
+def set_default_account(name: str, *, path: Path | None = None) -> None:
     """Set an existing account profile as the default."""
-    store = _read_store(path)
+    target_path = path or DEFAULT_ACCOUNTS_PATH
+    store = _read_store(target_path)
     if name not in store.get("accounts", {}):
         raise AccountStoreError(f"Account profile not found: {name!r}")
     store["default"] = name
-    _write_store(path, store)
+    _write_store(target_path, store)
 
 
-def remove_account(name: str, *, path: Path = DEFAULT_ACCOUNTS_PATH) -> bool:
+def remove_account(name: str, *, path: Path | None = None) -> bool:
     """Remove a saved account profile."""
-    store = _read_store(path)
+    target_path = path or DEFAULT_ACCOUNTS_PATH
+    store = _read_store(target_path)
     accounts = store.get("accounts", {})
     if name not in accounts:
         return False
     del accounts[name]
     if store.get("default") == name:
         store["default"] = next(iter(sorted(accounts)), None)
-    _write_store(path, store)
+    _write_store(target_path, store)
     return True

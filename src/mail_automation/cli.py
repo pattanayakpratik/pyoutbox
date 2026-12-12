@@ -24,7 +24,7 @@ from mail_automation.accounts import (
     set_default_account,
     upsert_account,
 )
-from mail_automation.config import ConfigError, load_config
+from mail_automation.config import ConfigError, load_config, resolve_env_file
 from mail_automation.db import MailDatabase
 from mail_automation.imap_client import ImapDraftTransport
 from mail_automation.models import (
@@ -1364,11 +1364,65 @@ def account_add(
     )
 
 
+@account_app.command("import-env")
+def account_import_env(
+    name: str = typer.Argument("default", help="Profile name to save the .env account under."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+    default: bool = typer.Option(True, "--default/--no-default", help="Set as active default profile."),
+) -> None:
+    """Import your existing .env email configuration into a named account profile."""
+    resolved_env = resolve_env_file(env_file)
+    if not resolved_env.is_file():
+        err_console.print(f"[red]No .env file found at[/red] {resolved_env}")
+        raise typer.Exit(code=1)
+
+    cfg = _load_app_config(env_file=resolved_env, require_smtp=True, require_sender=True)
+    try:
+        profile_obj = build_account_profile(
+            name=name,
+            email=cfg.sender.from_email,
+            password=cfg.smtp.password,
+            from_name=cfg.sender.from_name,
+            username=cfg.smtp.username,
+            smtp_host=cfg.smtp.host,
+            smtp_port=cfg.smtp.port,
+            smtp_security=cfg.smtp.security,
+            imap_host=cfg.imap.host,
+            imap_port=cfg.imap.port,
+            drafts_mailbox=cfg.imap.drafts_mailbox,
+            reply_to=cfg.sender.reply_to,
+            unsubscribe_url=cfg.sender.unsubscribe_url,
+            unsubscribe_email=cfg.sender.unsubscribe_email,
+        )
+        upsert_account(profile_obj, set_default=default)
+    except (AccountStoreError, ValueError) as exc:
+        err_console.print(f"[red]Failed to import .env account:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Imported .env account into profile '{profile_obj.name}'[/green] ({profile_obj.email})"
+    )
+
+
 @account_app.command("list")
 def account_list() -> None:
     """List saved email account profiles."""
     default_name, profiles = list_accounts()
     if not profiles:
+        fallback_env = resolve_env_file(None)
+        if fallback_env.is_file():
+            try:
+                cfg = load_config(env_file=fallback_env)
+                if cfg.sender.from_email:
+                    console.print(
+                        f"[cyan]Active .env account:[/cyan] {cfg.sender.from_email} "
+                        f"({cfg.smtp.host}:{cfg.smtp.port}) from {fallback_env}\n"
+                        "[yellow]No named profiles in accounts.json yet. "
+                        "Run 'mailauto account import-env personal' to save it, or 'mailauto account add' for another account.[/yellow]"
+                    )
+                    return
+            except ConfigError:
+                pass
         console.print("[yellow]No saved account profiles. Add one with 'mailauto account add'.[/yellow]")
         return
 

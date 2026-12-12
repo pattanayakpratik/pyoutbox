@@ -464,3 +464,34 @@ def test_cli_quick_send_and_server_drafts(tmp_path: Path, monkeypatch) -> None:
     )
     assert res_send.exit_code == 0
     assert "Sent 1 server draft(s)" in res_send.stdout
+
+
+def test_cli_account_import_env_and_list(tmp_path: Path, monkeypatch) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
+        "MAILAUTO_SMTP_USERNAME=me@gmail.com\n"
+        "MAILAUTO_SMTP_PASSWORD=pw\n"
+        "MAILAUTO_FROM_NAME=Me\n"
+        "MAILAUTO_FROM_EMAIL=me@gmail.com\n",
+        encoding="utf-8",
+    )
+    accounts_path = tmp_path / "accounts.json"
+    monkeypatch.setattr("mail_automation.accounts.DEFAULT_ACCOUNTS_PATH", accounts_path)
+    monkeypatch.setattr("mail_automation.config.DEFAULT_ACCOUNTS_PATH", accounts_path)
+    monkeypatch.chdir(tmp_path)
+
+    res_list_before = runner.invoke(app, ["account", "list"])
+    assert res_list_before.exit_code == 0
+    assert "me@gmail.com" in res_list_before.stdout
+
+    res_import = runner.invoke(
+        app, ["account", "import-env", "personal", "--env-file", str(env_path)]
+    )
+    assert res_import.exit_code == 0
+    assert "Imported .env account into profile 'personal'" in res_import.stdout
+
+    res_list_after = runner.invoke(app, ["account", "list"])
+    assert res_list_after.exit_code == 0
+    assert "personal" in res_list_after.stdout
+    assert "me@gmail.com" in res_list_after.stdout
