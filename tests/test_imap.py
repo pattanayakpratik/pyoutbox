@@ -81,3 +81,41 @@ def test_imap_delete_matching_drafts_handles_utf8_subject(monkeypatch) -> None:
     assert deleted == 1
     fake_client.store.assert_called_once_with("1", "+FLAGS", "(\\Deleted)")
     fake_client.expunge.assert_called_once()
+
+
+def test_imap_delete_matching_drafts_handles_folded_rfc2047_subject(monkeypatch) -> None:
+    fake_client = MagicMock()
+    fake_client.list.return_value = (
+        "OK",
+        [b'(\\HasNoChildren \\Drafts) "/" "[Gmail]/Drafts"'],
+    )
+    fake_client.select.return_value = ("OK", [b"1"])
+
+    folded_hdr = (
+        b"To: sheetal.k@inspironlabs.com\r\n"
+        b"Subject: Application for Python & Generative AI Engineer =?utf-8?b?KDDigJMy?=\r\n"
+        b" Years) =?utf-8?b?4oCT?= Pratik Pattanayak\r\n"
+        b"Message-ID: <folded@gmail.com>\r\n\r\n"
+    )
+    fake_client.fetch.return_value = (
+        "OK",
+        [(b"1 (BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT TO)] {180}", folded_hdr), b")"],
+    )
+
+    monkeypatch.setattr("imaplib.IMAP4_SSL", lambda host, port, timeout: fake_client)
+
+    cfg = ImapConfig(host="imap.gmail.com", port=993, username="p@example.com", password="pw")
+    with ImapDraftTransport(cfg) as transport:
+        deleted = transport.delete_matching_drafts(
+            [
+                (
+                    None,
+                    "sheetal.k@inspironlabs.com",
+                    "Application for Python & Generative AI Engineer (0\u20132 Years) \u2013 Pratik Pattanayak",
+                )
+            ]
+        )
+
+    assert deleted == 1
+    fake_client.store.assert_called_once_with("1", "+FLAGS", "(\\Deleted)")
+    fake_client.expunge.assert_called_once()

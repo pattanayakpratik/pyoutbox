@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import email
-import email.header
 import email.policy
 import imaplib
 import re
@@ -158,18 +157,6 @@ class ImapDraftTransport:
         except imaplib.IMAP4.error as exc:
             raise SmtpDeliveryError(f"IMAP error: {exc}", transient=False) from exc
 
-    @staticmethod
-    def _decode_header_text(raw_value: str | None) -> str:
-        if not raw_value:
-            return ""
-        parts: list[str] = []
-        for chunk, charset in email.header.decode_header(raw_value):
-            if isinstance(chunk, bytes):
-                parts.append(chunk.decode(charset or "utf-8", errors="replace"))
-            else:
-                parts.append(chunk)
-        return "".join(parts).strip()
-
     def delete_matching_drafts(
         self, targets: Sequence[tuple[str | None, str, str]]
     ) -> int:
@@ -209,10 +196,10 @@ class ImapDraftTransport:
             if not seq_match:
                 continue
             seq_num = seq_match.group(1)
-            hdr_msg = email.message_from_bytes(item[1])
-            hdr_id = (hdr_msg.get("Message-ID") or "").strip()
-            hdr_subj = self._decode_header_text(hdr_msg.get("Subject"))
-            hdr_to = self._decode_header_text(hdr_msg.get("To")).lower()
+            hdr_msg = email.message_from_bytes(item[1], policy=email.policy.default)
+            hdr_id = str(hdr_msg.get("Message-ID") or "").strip()
+            hdr_subj = str(hdr_msg.get("Subject") or "").strip()
+            hdr_to = str(hdr_msg.get("To") or "").strip().lower()
 
             matched = bool(hdr_id and hdr_id in msg_ids) or any(
                 (t_email in hdr_to) and (t_subj == hdr_subj)
