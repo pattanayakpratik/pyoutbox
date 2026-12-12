@@ -113,19 +113,23 @@ def _print_send_summary(summary: SendSummary, max_failure_rate: float) -> None:
         raise typer.Exit(code=2)
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"mailauto {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
 def main(
     version: bool = typer.Option(
         False,
         "--version",
-        help="Show CLI version and exit.",
+        callback=_version_callback,
         is_eager=True,
+        help="Show CLI version and exit.",
     ),
 ) -> None:
     """Opt-in bulk email sender CLI."""
-    if version:
-        console.print(f"mailauto {__version__}")
-        raise typer.Exit()
 
 
 @app.command()

@@ -11,6 +11,8 @@ from dotenv import dotenv_values
 from mail_automation.models import AppConfig, SecurityMode, SenderIdentity, SmtpConfig
 
 DEFAULT_DB_PATH = Path("mailauto.db")
+GLOBAL_ENV_PATH = Path.home() / ".mailauto" / ".env"
+PROJECT_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 VALID_SECURITY_MODES: tuple[SecurityMode, ...] = ("starttls", "ssl", "none")
 
 
@@ -18,9 +20,19 @@ class ConfigError(ValueError):
     """Raised when required configuration values are missing or invalid."""
 
 
+def resolve_env_file(env_file: Path | None) -> Path:
+    """Resolve explicit .env path or fall back to local, user-global, then project .env."""
+    if env_file is not None:
+        return env_file
+    for candidate in (Path(".env"), GLOBAL_ENV_PATH, PROJECT_ENV_PATH):
+        if candidate.is_file():
+            return candidate
+    return Path(".env")
+
+
 def _read_env_sources(env_file: Path | None, environ: Mapping[str, str] | None) -> dict[str, str]:
     merged: dict[str, str] = {}
-    target_env = env_file if env_file is not None else Path(".env")
+    target_env = resolve_env_file(env_file)
     if target_env.exists():
         for key, value in dotenv_values(target_env).items():
             if value is not None:

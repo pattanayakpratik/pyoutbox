@@ -15,9 +15,12 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 mailauto init --write-env
+
+# Optional: install global launchers into ~/.local/bin (Git Bash, PowerShell, CMD)
+powershell -ExecutionPolicy Bypass -File .\scripts\install-global.ps1
 ```
 
-Edit `.env` with your SMTP server details (e.g. Gmail App Password, Outlook, or custom SMTP) and sender identity.
+Edit `.env` with your SMTP server details (e.g. Gmail App Password, Outlook, or custom SMTP) and sender identity. When running `mailauto` from another folder, it checks `./.env` first, then `~/.mailauto/.env`, then this repository's `.env`.
 
 ## Workflow 1: Job Applications / Tailored CSV + Same Resume (`send-csv`)
 
