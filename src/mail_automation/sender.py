@@ -212,6 +212,7 @@ def run_campaign_send(
     suppressed_skipped = 0
     paused_by_breaker = False
     sent_draft_targets: list[tuple[str | None, str, str]] = []
+    attachment_cache: dict[str, tuple[str, str, str, bytes]] = {}
 
     batches = _chunked(deliveries, batch_size)
     for batch_index, batch in enumerate(batches):
@@ -276,6 +277,7 @@ def run_campaign_send(
                         recipient=recipient,
                         rendered=rendered,
                         attachments=row_attachments,
+                        attachment_cache=attachment_cache,
                     )
                 except Exception as exc:
                     db.mark_delivery_failed(record.id, str(exc))

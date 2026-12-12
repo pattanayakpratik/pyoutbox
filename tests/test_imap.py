@@ -75,11 +75,14 @@ def test_imap_delete_matching_drafts_handles_utf8_subject(monkeypatch) -> None:
     cfg = ImapConfig(host="imap.gmail.com", port=993, username="p@example.com", password="pw")
     with ImapDraftTransport(cfg) as transport:
         deleted = transport.delete_matching_drafts(
-            [(None, "a@example.com", "Application \u2013 Role")]
+            [
+                (None, "a@example.com", "Application \u2013 Role"),
+                ("<id-2@gmail.com>", "keep@example.com", "Keep Me"),
+            ]
         )
 
-    assert deleted == 1
-    fake_client.store.assert_called_once_with("1", "+FLAGS", "(\\Deleted)")
+    assert deleted == 2
+    fake_client.store.assert_called_once_with("1,2", "+FLAGS", "(\\Deleted)")
     fake_client.expunge.assert_called_once()
 
 

@@ -304,3 +304,35 @@ def test_run_campaign_draft_mode_marks_deliveries_drafted(tmp_path: Path) -> Non
     assert len(deleted_batches) == 1
     assert len(deleted_batches[0]) == 2
     assert deleted_batches[0][0][0] is not None
+
+
+def test_attachment_cache_reads_file_once(tmp_path: Path, monkeypatch) -> None:
+    from mail_automation.smtp_client import build_mime_message
+    from mail_automation.templates import RenderedMessage
+
+    att = tmp_path / "resume.pdf"
+    att.write_bytes(b"%PDF-1.4 cached")
+    read_calls = 0
+    orig_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self: Path) -> bytes:
+        nonlocal read_calls
+        if self == att:
+            read_calls += 1
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+
+    cache: dict[str, tuple[str, str, str, bytes]] = {}
+    rendered = RenderedMessage("Subj", "Body", None, None, None)
+    sender = SenderIdentity("S", "s@example.com")
+    for i in range(3):
+        build_mime_message(
+            sender=sender,
+            recipient=Recipient(email=f"u{i}@example.com"),
+            rendered=rendered,
+            attachments=[att],
+            attachment_cache=cache,
+        )
+
+    assert read_calls == 1

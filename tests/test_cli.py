@@ -349,3 +349,42 @@ def test_cli_drafts_csv_creates_drafts_without_sending(tmp_path: Path, monkeypat
     assert "draft-batch-1" in res_send_drafts.stdout
     assert len(sent_after_draft) == 1
     assert sent_after_draft[0]["Subject"] == "Role 1"
+
+
+def test_cli_fast_flag_zeroes_delays(tmp_path: Path, monkeypatch) -> None:
+    db_path = tmp_path / "fast.db"
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
+        "MAILAUTO_FROM_EMAIL=candidate@gmail.com\n",
+        encoding="utf-8",
+    )
+    csv_file = tmp_path / "jobs.csv"
+    csv_file.write_text("mail id,Subject,body\nhr@x.com,Role,Hi\n", encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    def fake_run(**kwargs):
+        captured.update(kwargs)
+        from mail_automation.models import SendSummary
+
+        return SendSummary("c", 1, 1, 1, 0, 0, False, False, False)
+
+    monkeypatch.setattr("mail_automation.cli.run_campaign_send", fake_run)
+
+    res = runner.invoke(
+        app,
+        [
+            "send-csv",
+            str(csv_file),
+            "--fast",
+            "--yes",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res.exit_code == 0
+    assert captured["batch_delay_seconds"] == 0.0
+    assert captured["per_email_delay_seconds"] == 0.0

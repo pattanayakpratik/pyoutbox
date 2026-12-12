@@ -208,8 +208,7 @@ class ImapDraftTransport:
             if matched:
                 seq_to_delete.append(seq_num)
 
-        for seq_num in seq_to_delete:
-            self._client.store(seq_num, "+FLAGS", "(\\Deleted)")
         if seq_to_delete:
+            self._client.store(",".join(seq_to_delete), "+FLAGS", "(\\Deleted)")
             self._client.expunge()
         return len(seq_to_delete)

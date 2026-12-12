@@ -11,6 +11,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 from rich.table import Table
 
 from mail_automation import __version__
@@ -122,6 +123,34 @@ def _print_send_summary(summary: SendSummary, max_failure_rate: float) -> None:
             f"{max_failure_rate:.0%}. Inspect failures with 'mailauto status --campaign {summary.campaign_id}'.[/yellow]"
         )
         raise typer.Exit(code=2)
+
+
+def _run_with_progress(
+    *, total: int, label: str, dry_run: bool, **kwargs: object
+) -> SendSummary:
+    if dry_run or total <= 0:
+        return run_campaign_send(dry_run=dry_run, **kwargs)  # type: ignore[arg-type]
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        TextColumn("{task.fields[current]}"),
+        console=console,
+        transient=True,
+    ) as progress:
+        task_id = progress.add_task(label, total=total, current="")
+
+        def _on_progress(record: object, status_text: str) -> None:
+            email_addr = getattr(record, "email", "")
+            progress.update(task_id, advance=1, current=f"{email_addr} ({status_text})")
+
+        return run_campaign_send(
+            dry_run=False,
+            on_progress=_on_progress,
+            **kwargs,  # type: ignore[arg-type]
+        )
 
 
 def _version_callback(value: bool) -> None:
@@ -467,8 +496,9 @@ def test_send(
 def send(
     campaign: str = typer.Option(..., "--campaign", "-c", help="Campaign ID to send."),
     batch_size: int = typer.Option(50, "--batch-size", help="Messages per SMTP batch."),
-    batch_delay: float = typer.Option(2.0, "--batch-delay", help="Seconds to pause between batches."),
+    batch_delay: float = typer.Option(1.0, "--batch-delay", help="Seconds to pause between batches."),
     email_delay: float = typer.Option(0.0, "--email-delay", help="Seconds to pause between emails."),
+    fast: bool = typer.Option(False, "--fast", help="Disable delays between emails and batches."),
     max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient SMTP errors."),
     max_failure_rate: float = typer.Option(
         0.05, "--max-failure-rate", help="Pause campaign if failure ratio exceeds this threshold."
@@ -527,13 +557,15 @@ def send(
             raise typer.Exit(code=0)
 
     try:
-        summary = run_campaign_send(
+        summary = _run_with_progress(
+            total=len(pending),
+            label="Saving drafts" if draft else "Sending",
             db=db,
             config=config,
             campaign_id=campaign,
             batch_size=batch_size,
-            batch_delay_seconds=batch_delay,
-            per_email_delay_seconds=email_delay,
+            batch_delay_seconds=0.0 if fast else batch_delay,
+            per_email_delay_seconds=0.0 if fast else email_delay,
             max_retries=max_retries,
             max_failure_rate=max_failure_rate,
             min_sample_for_breaker=min_sample,
@@ -668,7 +700,9 @@ def _execute_csv_workflow(
     db.add_recipients(campaign_id, report.valid)
 
     try:
-        summary = run_campaign_send(
+        summary = _run_with_progress(
+            total=len(report.valid),
+            label="Saving drafts" if draft_mode else "Sending",
             db=db,
             config=config,
             campaign_id=campaign_id,
@@ -697,13 +731,14 @@ def send_drafts(
         "-c",
         help="Campaign ID with drafted messages (defaults to latest drafted campaign).",
     ),
-    batch_size: int = typer.Option(10, "--batch-size", help="Messages per SMTP batch."),
+    batch_size: int = typer.Option(25, "--batch-size", help="Messages per SMTP batch."),
     batch_delay: float = typer.Option(
-        5.0, "--batch-delay", help="Seconds to pause between batches."
+        1.0, "--batch-delay", help="Seconds to pause between batches."
     ),
     email_delay: float = typer.Option(
-        2.0, "--email-delay", help="Seconds to pause between each email."
+        0.25, "--email-delay", help="Seconds to pause between each email."
     ),
+    fast: bool = typer.Option(False, "--fast", help="Disable delays between emails and batches."),
     max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient SMTP errors."),
     max_failure_rate: float = typer.Option(
         0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
@@ -760,13 +795,15 @@ def send_drafts(
             raise typer.Exit(code=0)
 
     try:
-        summary = run_campaign_send(
+        summary = _run_with_progress(
+            total=len(drafted),
+            label="Sending drafts",
             db=db,
             config=config,
             campaign_id=camp.id,
             batch_size=batch_size,
-            batch_delay_seconds=batch_delay,
-            per_email_delay_seconds=email_delay,
+            batch_delay_seconds=0.0 if fast else batch_delay,
+            per_email_delay_seconds=0.0 if fast else email_delay,
             max_retries=max_retries,
             max_failure_rate=max_failure_rate,
             min_sample_for_breaker=min_sample,
@@ -796,13 +833,14 @@ def send_csv(
     campaign: Optional[str] = typer.Option(
         None, "--campaign", "-c", help="Optional campaign ID (auto-generated if omitted)."
     ),
-    batch_size: int = typer.Option(10, "--batch-size", help="Messages per batch."),
+    batch_size: int = typer.Option(25, "--batch-size", help="Messages per batch."),
     batch_delay: float = typer.Option(
-        5.0, "--batch-delay", help="Seconds to pause between batches."
+        1.0, "--batch-delay", help="Seconds to pause between batches."
     ),
     email_delay: float = typer.Option(
-        2.0, "--email-delay", help="Seconds to pause between each email."
+        0.25, "--email-delay", help="Seconds to pause between each email."
     ),
+    fast: bool = typer.Option(False, "--fast", help="Disable delays between emails and batches."),
     max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient errors."),
     max_failure_rate: float = typer.Option(
         0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
@@ -826,8 +864,8 @@ def send_csv(
         attach=attach,
         campaign=campaign,
         batch_size=batch_size,
-        batch_delay=batch_delay,
-        email_delay=email_delay,
+        batch_delay=0.0 if fast else batch_delay,
+        email_delay=0.0 if fast else email_delay,
         max_retries=max_retries,
         max_failure_rate=max_failure_rate,
         min_sample=min_sample,
@@ -854,13 +892,14 @@ def drafts_csv(
     campaign: Optional[str] = typer.Option(
         None, "--campaign", "-c", help="Optional campaign ID (auto-generated if omitted)."
     ),
-    batch_size: int = typer.Option(10, "--batch-size", help="Drafts per IMAP connection batch."),
+    batch_size: int = typer.Option(50, "--batch-size", help="Drafts per IMAP connection batch."),
     batch_delay: float = typer.Option(
-        1.0, "--batch-delay", help="Seconds to pause between batches."
+        0.0, "--batch-delay", help="Seconds to pause between batches."
     ),
     email_delay: float = typer.Option(
-        0.2, "--email-delay", help="Seconds to pause between each draft."
+        0.0, "--email-delay", help="Seconds to pause between each draft."
     ),
+    fast: bool = typer.Option(False, "--fast", help="Disable delays between drafts and batches."),
     max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient errors."),
     max_failure_rate: float = typer.Option(
         0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
@@ -881,8 +920,8 @@ def drafts_csv(
         attach=attach,
         campaign=campaign,
         batch_size=batch_size,
-        batch_delay=batch_delay,
-        email_delay=email_delay,
+        batch_delay=0.0 if fast else batch_delay,
+        email_delay=0.0 if fast else email_delay,
         max_retries=max_retries,
         max_failure_rate=max_failure_rate,
         min_sample=min_sample,

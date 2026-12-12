@@ -44,6 +44,7 @@ def build_mime_message(
     recipient: Recipient,
     rendered: RenderedMessage,
     attachments: Sequence[Path | str] = (),
+    attachment_cache: dict[str, tuple[str, str, str, bytes]] | None = None,
 ) -> EmailMessage:
     """Construct a standards-compliant MIME message with unsubscribe headers and attachments."""
     msg = EmailMessage()
@@ -88,20 +89,28 @@ def build_mime_message(
         if key in seen_paths:
             continue
         seen_paths.add(key)
-        if not path.is_file():
-            raise SmtpDeliveryError(
-                f"Attachment file not found: {path}", transient=False
-            )
-        mime_type, _ = mimetypes.guess_type(path.name)
-        if mime_type and "/" in mime_type:
-            maintype, subtype = mime_type.split("/", 1)
+        cached = attachment_cache.get(key) if attachment_cache is not None else None
+        if cached is not None:
+            filename, maintype, subtype, data = cached
         else:
-            maintype, subtype = "application", "octet-stream"
+            if not path.is_file():
+                raise SmtpDeliveryError(
+                    f"Attachment file not found: {path}", transient=False
+                )
+            mime_type, _ = mimetypes.guess_type(path.name)
+            if mime_type and "/" in mime_type:
+                maintype, subtype = mime_type.split("/", 1)
+            else:
+                maintype, subtype = "application", "octet-stream"
+            filename = path.name
+            data = path.read_bytes()
+            if attachment_cache is not None:
+                attachment_cache[key] = (filename, maintype, subtype, data)
         msg.add_attachment(
-            path.read_bytes(),
+            data,
             maintype=maintype,
             subtype=subtype,
-            filename=path.name,
+            filename=filename,
         )
 
     return msg
