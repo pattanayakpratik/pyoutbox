@@ -138,6 +138,9 @@ def run_campaign_send(
     max_failure_rate: float = 0.05,
     min_sample_for_breaker: int = 10,
     include_failed: bool = False,
+    include_drafted: bool = False,
+    drafted_only: bool = False,
+    cleanup_server_drafts: bool = False,
     dry_run: bool = False,
     draft_mode: bool = False,
     extra_attachments: Sequence[Path | str] = (),
@@ -179,7 +182,12 @@ def run_campaign_send(
         if not path.is_file():
             raise CampaignSendError(f"Campaign attachment file not found: {path}")
 
-    deliveries = db.get_deliveries_to_send(campaign_id, include_failed=include_failed)
+    deliveries = db.get_deliveries_to_send(
+        campaign_id,
+        include_failed=include_failed,
+        include_drafted=include_drafted,
+        drafted_only=drafted_only,
+    )
     total_pending = len(deliveries)
     if total_pending == 0:
         return SendSummary(
@@ -203,6 +211,7 @@ def run_campaign_send(
     failed = 0
     suppressed_skipped = 0
     paused_by_breaker = False
+    sent_draft_targets: list[tuple[str | None, str, str]] = []
 
     batches = _chunked(deliveries, batch_size)
     for batch_index, batch in enumerate(batches):
@@ -300,9 +309,15 @@ def run_campaign_send(
                 attempted += 1
                 if delivered:
                     if draft_mode:
-                        db.mark_delivery_drafted(record.id)
+                        db.mark_delivery_drafted(
+                            record.id, draft_message_id=mime_msg.get("Message-ID")
+                        )
                     else:
                         db.mark_delivery_sent(record.id)
+                        if record.status == "drafted":
+                            sent_draft_targets.append(
+                                (record.draft_message_id, record.email, rendered.subject)
+                            )
                     sent += 1
                     if on_progress:
                         on_progress(record, "drafted" if draft_mode else "sent")
@@ -328,12 +343,25 @@ def run_campaign_send(
         ):
             sleep_fn(batch_delay_seconds)
 
+    if not dry_run and cleanup_server_drafts and sent_draft_targets and config.imap.host:
+        try:
+            with draft_transport_factory(config.imap) as draft_transport:
+                deleter = getattr(draft_transport, "delete_matching_drafts", None)
+                if callable(deleter):
+                    deleter(sent_draft_targets)
+        except Exception:
+            pass
+
     if not dry_run:
         if paused_by_breaker:
             db.update_campaign_status(campaign_id, "paused")
         else:
             stats = db.get_campaign_stats(campaign_id)
-            next_status = "completed" if stats["pending"] == 0 else "paused"
+            next_status = (
+                "completed"
+                if stats["pending"] == 0 and (draft_mode or stats["drafted"] == 0)
+                else "paused"
+            )
             db.update_campaign_status(campaign_id, next_status)
 
     return SendSummary(

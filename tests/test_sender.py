@@ -280,3 +280,27 @@ def test_run_campaign_draft_mode_marks_deliveries_drafted(tmp_path: Path) -> Non
     assert db.get_campaign_stats("c1")["drafted"] == 2
     assert db.get_campaign_stats("c1")["sent"] == 0
     assert len(FakeTransport.sent_messages) == 2
+
+    deleted_batches = []
+
+    class CleanupImapTransport(FakeTransport):
+        def delete_matching_drafts(self, targets):
+            deleted_batches.append(list(targets))
+            return len(targets)
+
+    sent_summary = run_campaign_send(
+        db=db,
+        config=cfg,
+        campaign_id="c1",
+        drafted_only=True,
+        cleanup_server_drafts=True,
+        transport_factory=lambda smtp_cfg: FakeTransport(smtp_cfg),
+        draft_transport_factory=lambda imap_cfg: CleanupImapTransport(cfg.smtp),
+        sleep_fn=lambda _: None,
+    )
+    assert sent_summary.sent == 2
+    assert db.get_campaign_stats("c1")["drafted"] == 0
+    assert db.get_campaign_stats("c1")["sent"] == 2
+    assert len(deleted_batches) == 1
+    assert len(deleted_batches[0]) == 2
+    assert deleted_batches[0][0][0] is not None

@@ -479,6 +479,9 @@ def send(
     retry_failed: bool = typer.Option(
         False, "--retry-failed", help="Include previously failed deliveries."
     ),
+    include_drafted: bool = typer.Option(
+        False, "--include-drafted", help="Also send rows currently marked as drafted."
+    ),
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Render & validate without connecting to SMTP/IMAP or updating DB."
     ),
@@ -506,7 +509,9 @@ def send(
         err_console.print(f"[red]Campaign not found:[/red] {campaign}")
         raise typer.Exit(code=1)
 
-    pending = db.get_deliveries_to_send(campaign, include_failed=retry_failed)
+    pending = db.get_deliveries_to_send(
+        campaign, include_failed=retry_failed, include_drafted=include_drafted
+    )
     if not pending:
         console.print(f"[yellow]No pending recipients to process for campaign '{campaign}'.[/yellow]")
         raise typer.Exit(code=0)
@@ -533,6 +538,8 @@ def send(
             max_failure_rate=max_failure_rate,
             min_sample_for_breaker=min_sample,
             include_failed=retry_failed,
+            include_drafted=include_drafted,
+            cleanup_server_drafts=include_drafted,
             dry_run=dry_run,
             draft_mode=draft,
             extra_attachments=attach or (),
@@ -677,6 +684,98 @@ def _execute_csv_workflow(
         )
     except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
         err_console.print(f"[red]Operation failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    _print_send_summary(summary, max_failure_rate)
+
+
+@app.command("send-drafts")
+def send_drafts(
+    campaign: Optional[str] = typer.Option(
+        None,
+        "--campaign",
+        "-c",
+        help="Campaign ID with drafted messages (defaults to latest drafted campaign).",
+    ),
+    batch_size: int = typer.Option(10, "--batch-size", help="Messages per SMTP batch."),
+    batch_delay: float = typer.Option(
+        5.0, "--batch-delay", help="Seconds to pause between batches."
+    ),
+    email_delay: float = typer.Option(
+        2.0, "--email-delay", help="Seconds to pause between each email."
+    ),
+    max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient SMTP errors."),
+    max_failure_rate: float = typer.Option(
+        0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
+    ),
+    min_sample: int = typer.Option(
+        5, "--min-sample", help="Minimum sends before circuit breaker evaluates."
+    ),
+    keep_server_drafts: bool = typer.Option(
+        False,
+        "--keep-server-drafts",
+        help="Keep copies in the server Drafts folder after sending via SMTP.",
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview drafted messages without sending."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Send previously drafted emails via SMTP and remove sent copies from Drafts."""
+    config = _load_app_config(
+        env_file=env_file,
+        db_path=db_path,
+        require_smtp=not dry_run,
+        require_sender=True,
+    )
+    db = _open_db(config)
+
+    if campaign is not None:
+        camp = db.get_campaign(campaign)
+        if camp is None:
+            err_console.print(f"[red]Campaign not found:[/red] {campaign}")
+            raise typer.Exit(code=1)
+    else:
+        camp = db.get_latest_drafted_campaign()
+        if camp is None:
+            console.print("[yellow]No campaigns with drafted messages found.[/yellow]")
+            raise typer.Exit(code=0)
+
+    drafted = db.get_deliveries_to_send(camp.id, drafted_only=True)
+    if not drafted:
+        console.print(f"[yellow]No drafted messages left to send for '{camp.id}'.[/yellow]")
+        raise typer.Exit(code=0)
+
+    console.print(
+        f"[cyan]Selected drafted campaign:[/cyan] {camp.id} ({camp.name}) — {len(drafted)} drafts"
+    )
+    if not dry_run and not yes:
+        confirmed = typer.confirm(
+            f"Send {len(drafted)} drafted emails for '{camp.id}' from {config.sender.from_email}?"
+        )
+        if not confirmed:
+            console.print("[yellow]Cancelled.[/yellow]")
+            raise typer.Exit(code=0)
+
+    try:
+        summary = run_campaign_send(
+            db=db,
+            config=config,
+            campaign_id=camp.id,
+            batch_size=batch_size,
+            batch_delay_seconds=batch_delay,
+            per_email_delay_seconds=email_delay,
+            max_retries=max_retries,
+            max_failure_rate=max_failure_rate,
+            min_sample_for_breaker=min_sample,
+            drafted_only=True,
+            cleanup_server_drafts=not keep_server_drafts,
+            dry_run=dry_run,
+        )
+    except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
+        err_console.print(f"[red]Send failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
     _print_send_summary(summary, max_failure_rate)

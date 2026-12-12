@@ -35,6 +35,10 @@ Prepare a CSV like [examples/job_applications.csv](examples/job_applications.csv
    ```powershell
    mailauto drafts-csv examples/job_applications.csv --resume path/to/resume.pdf
    ```
+   Later, send those drafts directly from the terminal (and clean them from Gmail Drafts):
+   ```powershell
+   mailauto send-drafts
+   ```
 
 3. **Or send directly with rate limiting** (prompts for confirmation unless `--yes` is passed):
    ```powershell

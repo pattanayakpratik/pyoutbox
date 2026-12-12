@@ -116,6 +116,7 @@ class DeliveryRecord:
     attempts: int
     last_error: str | None
     sent_at: str | None
+    draft_message_id: str | None = None
 
 
 @dataclass(frozen=True)

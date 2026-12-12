@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     sent_at TEXT,
+    draft_message_id TEXT,
     UNIQUE(campaign_id, email),
     FOREIGN KEY(campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
 );
@@ -94,6 +95,7 @@ class MailDatabase:
             self._ensure_column(conn, "deliveries", "subject", "TEXT")
             self._ensure_column(conn, "deliveries", "body", "TEXT")
             self._ensure_column(conn, "deliveries", "attachments_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "deliveries", "draft_message_id", "TEXT")
 
     @staticmethod
     def _ensure_column(
@@ -211,11 +213,39 @@ class MailDatabase:
             )
             return conn.total_changes - before
 
+    def get_latest_drafted_campaign(self) -> Campaign | None:
+        """Return the newest campaign that still has drafted deliveries."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT c.* FROM campaigns c
+                WHERE EXISTS (
+                    SELECT 1 FROM deliveries d
+                    WHERE d.campaign_id = c.id AND d.status = 'drafted'
+                )
+                ORDER BY c.created_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        return self._row_to_campaign(row) if row is not None else None
+
     def get_deliveries_to_send(
-        self, campaign_id: str, *, include_failed: bool = False
+        self,
+        campaign_id: str,
+        *,
+        include_failed: bool = False,
+        include_drafted: bool = False,
+        drafted_only: bool = False,
     ) -> list[DeliveryRecord]:
         """Return deliveries eligible for sending in deterministic order."""
-        statuses = ("pending", "failed") if include_failed else ("pending",)
+        if drafted_only:
+            statuses: list[str] = ["drafted"]
+        else:
+            statuses = ["pending"]
+            if include_drafted:
+                statuses.append("drafted")
+            if include_failed:
+                statuses.append("failed")
         placeholders = ", ".join("?" for _ in statuses)
         with self._connect() as conn:
             rows = conn.execute(
@@ -284,16 +314,19 @@ class MailDatabase:
                 (utc_now_iso(), delivery_id),
             )
 
-    def mark_delivery_drafted(self, delivery_id: int) -> None:
+    def mark_delivery_drafted(
+        self, delivery_id: int, *, draft_message_id: str | None = None
+    ) -> None:
         """Mark a delivery as saved to the mail server's Drafts folder."""
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE deliveries
-                SET status = 'drafted', attempts = attempts + 1, last_error = NULL, sent_at = ?
+                SET status = 'drafted', attempts = attempts + 1, last_error = NULL,
+                    sent_at = ?, draft_message_id = COALESCE(?, draft_message_id)
                 WHERE id = ?
                 """,
-                (utc_now_iso(), delivery_id),
+                (utc_now_iso(), draft_message_id, delivery_id),
             )
 
     def mark_delivery_failed(self, delivery_id: int, error: str) -> None:
@@ -446,4 +479,5 @@ class MailDatabase:
             attempts=int(row["attempts"]),
             last_error=row["last_error"],
             sent_at=row["sent_at"],
+            draft_message_id=row["draft_message_id"] if "draft_message_id" in row.keys() else None,
         )

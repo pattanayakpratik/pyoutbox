@@ -306,3 +306,46 @@ def test_cli_drafts_csv_creates_drafts_without_sending(tmp_path: Path, monkeypat
     assert "Saved as drafts" in res.stdout
     assert len(drafted_messages) == 1
     assert drafted_messages[0]["Subject"] == "Role 1"
+
+    sent_after_draft = []
+
+    class DummySmtpTransport:
+        def __init__(self, smtp_cfg):
+            self.smtp_cfg = smtp_cfg
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def send_message(self, msg):
+            sent_after_draft.append(msg)
+
+    monkeypatch.setattr(
+        "mail_automation.cli.run_campaign_send",
+        lambda **kwargs: sender_mod.run_campaign_send(
+            **{
+                **kwargs,
+                "transport_factory": DummySmtpTransport,
+                "draft_transport_factory": DummyImapTransport,
+                "sleep_fn": lambda _: None,
+            }
+        ),
+    )
+
+    res_send_drafts = runner.invoke(
+        app,
+        [
+            "send-drafts",
+            "--yes",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_send_drafts.exit_code == 0
+    assert "draft-batch-1" in res_send_drafts.stdout
+    assert len(sent_after_draft) == 1
+    assert sent_after_draft[0]["Subject"] == "Role 1"

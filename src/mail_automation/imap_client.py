@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import email
+import email.header
 import email.policy
 import imaplib
 import re
 import time
 from email.message import EmailMessage
 from types import TracebackType
+from typing import Sequence
 
 from mail_automation.models import ImapConfig
 from mail_automation.smtp_client import SmtpDeliveryError
@@ -154,3 +157,72 @@ class ImapDraftTransport:
             ) from exc
         except imaplib.IMAP4.error as exc:
             raise SmtpDeliveryError(f"IMAP error: {exc}", transient=False) from exc
+
+    @staticmethod
+    def _decode_header_text(raw_value: str | None) -> str:
+        if not raw_value:
+            return ""
+        parts: list[str] = []
+        for chunk, charset in email.header.decode_header(raw_value):
+            if isinstance(chunk, bytes):
+                parts.append(chunk.decode(charset or "utf-8", errors="replace"))
+            else:
+                parts.append(chunk)
+        return "".join(parts).strip()
+
+    def delete_matching_drafts(
+        self, targets: Sequence[tuple[str | None, str, str]]
+    ) -> int:
+        """Delete matching drafts from the Drafts mailbox by Message-ID or (To, Subject)."""
+        if not targets:
+            return 0
+        if self._client is None:
+            self.connect()
+        assert self._client is not None
+        assert self._drafts_mailbox is not None
+
+        mailbox = _quote_mailbox(self._drafts_mailbox)
+        typ, count_data = self._client.select(mailbox, readonly=False)
+        if typ != "OK":
+            return 0
+        total_msgs = int((count_data[0] or b"0").decode("ascii", errors="ignore") or 0)
+        if total_msgs <= 0:
+            return 0
+
+        typ, fetched = self._client.fetch(
+            f"1:{total_msgs}", "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT TO)])"
+        )
+        if typ != "OK" or not fetched:
+            return 0
+
+        msg_ids = {m_id.strip() for m_id, _, _ in targets if m_id}
+        to_subject_pairs = {
+            (to_addr.strip().lower(), subj.strip()) for _, to_addr, subj in targets if to_addr and subj
+        }
+
+        seq_to_delete: list[str] = []
+        for item in fetched:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            meta = item[0].decode("ascii", errors="ignore")
+            seq_match = re.match(r"^(\d+)\s", meta.strip())
+            if not seq_match:
+                continue
+            seq_num = seq_match.group(1)
+            hdr_msg = email.message_from_bytes(item[1])
+            hdr_id = (hdr_msg.get("Message-ID") or "").strip()
+            hdr_subj = self._decode_header_text(hdr_msg.get("Subject"))
+            hdr_to = self._decode_header_text(hdr_msg.get("To")).lower()
+
+            matched = bool(hdr_id and hdr_id in msg_ids) or any(
+                (t_email in hdr_to) and (t_subj == hdr_subj)
+                for t_email, t_subj in to_subject_pairs
+            )
+            if matched:
+                seq_to_delete.append(seq_num)
+
+        for seq_num in seq_to_delete:
+            self._client.store(seq_num, "+FLAGS", "(\\Deleted)")
+        if seq_to_delete:
+            self._client.expunge()
+        return len(seq_to_delete)
