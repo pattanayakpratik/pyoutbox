@@ -143,8 +143,8 @@ def render_campaign_message(
         assert rendered_html is not None
         rendered_text = html_to_plain_text(rendered_html)
 
-    unsub_url = context["unsubscribe_url"] or None
-    unsub_email = sender.unsubscribe_email
+    unsub_url = None if transactional else (context["unsubscribe_url"] or None)
+    unsub_email = None if transactional else sender.unsubscribe_email
 
     if not transactional:
         if not unsub_url and not unsub_email:

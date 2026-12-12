@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -15,7 +16,7 @@ from rich.table import Table
 from mail_automation import __version__
 from mail_automation.config import ConfigError, load_config
 from mail_automation.db import MailDatabase
-from mail_automation.models import AppConfig, Recipient, SuppressionReason
+from mail_automation.models import AppConfig, ImportReport, Recipient, SendSummary, SuppressionReason
 from mail_automation.recipients import (
     RecipientImportError,
     export_recipients,
@@ -68,6 +69,48 @@ def _open_db(config: AppConfig) -> MailDatabase:
     db = MailDatabase(config.db_path)
     db.init_schema()
     return db
+
+
+def _print_import_summary(report: ImportReport) -> None:
+    table = Table(title="Recipient Import Summary")
+    table.add_column("Metric", style="bold")
+    table.add_column("Count", justify="right")
+    table.add_row("Total rows", str(report.total_rows))
+    table.add_row("Valid & eligible", f"[green]{len(report.valid)}[/green]")
+    table.add_row("Invalid", f"[red]{len(report.invalid_rows)}[/red]")
+    table.add_row("Duplicates removed", str(report.duplicate_count))
+    table.add_row("Suppressed skipped", str(report.suppressed_count))
+    console.print(table)
+
+    if report.invalid_rows:
+        err_table = Table(title="Invalid Rows (first 10)")
+        err_table.add_column("Row")
+        err_table.add_column("Email")
+        err_table.add_column("Reason")
+        for item in report.invalid_rows[:10]:
+            err_table.add_row(item["row"], item["email"], item["reason"])
+        console.print(err_table)
+
+
+def _print_send_summary(summary: SendSummary, max_failure_rate: float) -> None:
+    table = Table(title=f"Campaign Send Summary ({summary.campaign_id})")
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+    table.add_row("Dry run", str(summary.dry_run))
+    table.add_row("Pending at start", str(summary.total_pending))
+    table.add_row("Attempted", str(summary.attempted))
+    table.add_row("Sent", f"[green]{summary.sent}[/green]")
+    table.add_row("Failed", f"[red]{summary.failed}[/red]")
+    table.add_row("Suppressed skipped", str(summary.suppressed_skipped))
+    table.add_row("Paused by circuit breaker", str(summary.paused_by_circuit_breaker))
+    console.print(table)
+
+    if summary.paused_by_circuit_breaker:
+        err_console.print(
+            "[yellow]Campaign paused automatically because the failure rate exceeded "
+            f"{max_failure_rate:.0%}. Inspect failures with 'mailauto status --campaign {summary.campaign_id}'.[/yellow]"
+        )
+        raise typer.Exit(code=2)
 
 
 @app.callback()
@@ -173,24 +216,7 @@ def import_list(
         err_console.print(f"[red]Import failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
-    table = Table(title="Recipient Import Summary")
-    table.add_column("Metric", style="bold")
-    table.add_column("Count", justify="right")
-    table.add_row("Total rows", str(report.total_rows))
-    table.add_row("Valid & eligible", f"[green]{len(report.valid)}[/green]")
-    table.add_row("Invalid", f"[red]{len(report.invalid_rows)}[/red]")
-    table.add_row("Duplicates removed", str(report.duplicate_count))
-    table.add_row("Suppressed skipped", str(report.suppressed_count))
-    console.print(table)
-
-    if report.invalid_rows:
-        err_table = Table(title="Invalid Rows (first 10)")
-        err_table.add_column("Row")
-        err_table.add_column("Email")
-        err_table.add_column("Reason")
-        for item in report.invalid_rows[:10]:
-            err_table.add_row(item["row"], item["email"], item["reason"])
-        console.print(err_table)
+    _print_import_summary(report)
 
     if out is not None:
         exported = export_recipients(report.valid, out)
@@ -494,24 +520,161 @@ def send(
         err_console.print(f"[red]Send failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
-    table = Table(title=f"Campaign Send Summary ({campaign})")
-    table.add_column("Metric", style="bold")
-    table.add_column("Value", justify="right")
-    table.add_row("Dry run", str(summary.dry_run))
-    table.add_row("Pending at start", str(summary.total_pending))
-    table.add_row("Attempted", str(summary.attempted))
-    table.add_row("Sent", f"[green]{summary.sent}[/green]")
-    table.add_row("Failed", f"[red]{summary.failed}[/red]")
-    table.add_row("Suppressed skipped", str(summary.suppressed_skipped))
-    table.add_row("Paused by circuit breaker", str(summary.paused_by_circuit_breaker))
-    console.print(table)
+    _print_send_summary(summary, max_failure_rate)
 
-    if summary.paused_by_circuit_breaker:
+
+@app.command("send-csv")
+def send_csv(
+    file: Path = typer.Argument(
+        ..., help="CSV or JSON file containing mail id, Subject, and body columns."
+    ),
+    attach: Optional[list[Path]] = typer.Option(
+        None,
+        "--attach",
+        "--resume",
+        "-a",
+        help="Shared attachment (e.g. resume.pdf) to send with every email.",
+    ),
+    campaign: Optional[str] = typer.Option(
+        None, "--campaign", "-c", help="Optional campaign ID (auto-generated if omitted)."
+    ),
+    batch_size: int = typer.Option(10, "--batch-size", help="Messages per SMTP batch."),
+    batch_delay: float = typer.Option(
+        5.0, "--batch-delay", help="Seconds to pause between batches."
+    ),
+    email_delay: float = typer.Option(
+        2.0, "--email-delay", help="Seconds to pause between each email."
+    ),
+    max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient SMTP errors."),
+    max_failure_rate: float = typer.Option(
+        0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
+    ),
+    min_sample: int = typer.Option(
+        5, "--min-sample", help="Minimum sends before circuit breaker evaluates."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Validate, preview, and test rendering without sending."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """One-step command to send tailored per-row emails from a CSV with a shared attachment/resume."""
+    config = _load_app_config(
+        env_file=env_file,
+        db_path=db_path,
+        require_smtp=not dry_run,
+        require_sender=True,
+    )
+    db = _open_db(config)
+
+    for att_path in attach or []:
+        if not att_path.is_file():
+            err_console.print(f"[red]Attachment file not found:[/red] {att_path}")
+            raise typer.Exit(code=1)
+
+    suppressed = set(db.get_suppressed_map().keys())
+    try:
+        report = load_recipients(file, suppressed_emails=suppressed)
+    except RecipientImportError as exc:
+        err_console.print(f"[red]Failed to load CSV/JSON:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    _print_import_summary(report)
+    if not report.valid:
+        err_console.print("[red]No valid, non-suppressed recipients found to send.[/red]")
+        raise typer.Exit(code=1)
+
+    missing_fields = [
+        r.email for r in report.valid if not r.subject or not r.body
+    ]
+    if missing_fields:
         err_console.print(
-            "[yellow]Campaign paused automatically because the failure rate exceeded "
-            f"{max_failure_rate:.0%}. Inspect failures with 'mailauto status --campaign {campaign}'.[/yellow]"
+            "[red]Every row in send-csv must have both Subject and body populated. "
+            f"Missing on: {', '.join(missing_fields[:5])}[/red]"
         )
-        raise typer.Exit(code=2)
+        raise typer.Exit(code=1)
+
+    sample = report.valid[0]
+    sample_attachments = list(
+        dict.fromkeys([*(str(p) for p in (attach or [])), *sample.attachments])
+    )
+    preview_text = (
+        f"[bold]From:[/bold] {config.sender.from_name} <{config.sender.from_email}>\n"
+        f"[bold]First To:[/bold] {sample.email}\n"
+        f"[bold]First Subject:[/bold] {sample.subject}\n"
+        f"[bold]Attachments:[/bold] {', '.join(sample_attachments) if sample_attachments else 'None'}\n"
+        f"[bold]First Body:[/bold]\n{sample.body}"
+    )
+    console.print(Panel(preview_text, title=f"Sample Preview (1 of {len(report.valid)})", border_style="cyan"))
+
+    if dry_run:
+        for item in report.valid:
+            try:
+                render_campaign_message(
+                    subject_template="",
+                    html_template=None,
+                    text_template=None,
+                    recipient=item,
+                    sender=config.sender,
+                    transactional=True,
+                )
+            except CampaignTemplateError as exc:
+                err_console.print(f"[red]Dry-run render failed for {item.email}:[/red] {exc}")
+                raise typer.Exit(code=1) from exc
+        _print_send_summary(
+            SendSummary(
+                campaign_id=campaign or "dry-run",
+                total_pending=len(report.valid),
+                attempted=len(report.valid),
+                sent=len(report.valid),
+                failed=0,
+                suppressed_skipped=report.suppressed_count,
+                paused_by_circuit_breaker=False,
+                dry_run=True,
+            ),
+            max_failure_rate,
+        )
+        return
+
+    if not yes:
+        confirmed = typer.confirm(
+            f"Send {len(report.valid)} tailored emails from {config.sender.from_email}?"
+        )
+        if not confirmed:
+            console.print("[yellow]Send cancelled.[/yellow]")
+            raise typer.Exit(code=0)
+
+    campaign_id = campaign or f"csv-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    if db.get_campaign(campaign_id) is None:
+        db.create_campaign(
+            campaign_id=campaign_id,
+            name=file.stem,
+            subject_template="",
+            transactional=True,
+            attachments=tuple(str(p) for p in (attach or [])),
+        )
+    db.add_recipients(campaign_id, report.valid)
+
+    try:
+        summary = run_campaign_send(
+            db=db,
+            config=config,
+            campaign_id=campaign_id,
+            batch_size=batch_size,
+            batch_delay_seconds=batch_delay,
+            per_email_delay_seconds=email_delay,
+            max_retries=max_retries,
+            max_failure_rate=max_failure_rate,
+            min_sample_for_breaker=min_sample,
+            dry_run=False,
+            extra_attachments=attach or (),
+        )
+    except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
+        err_console.print(f"[red]Send failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    _print_send_summary(summary, max_failure_rate)
 
 
 @app.command()

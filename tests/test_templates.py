@@ -78,10 +78,12 @@ def test_transactional_email_allows_no_unsubscribe() -> None:
         html_template=None,
         text_template="Use code 1234.",
         recipient=_recipient(),
-        sender=_sender(with_unsub=False),
+        sender=_sender(with_unsub=True),
         transactional=True,
     )
     assert rendered.text_body == "Use code 1234."
+    assert rendered.unsubscribe_url is None
+    assert rendered.unsubscribe_email is None
 
 
 def test_missing_template_variable_raises_strict_error() -> None:

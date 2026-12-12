@@ -136,3 +136,97 @@ def test_cli_direct_csv_mail_id_subject_body_attachment(tmp_path: Path) -> None:
         ["send", "--campaign", "direct-camp", "--dry-run", "--db", str(db_path), "--env-file", str(env_path)],
     )
     assert res_dry.exit_code == 0
+
+
+def test_cli_send_csv_with_shared_resume_dry_run_and_send(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db_path = tmp_path / "jobs.db"
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "MAILAUTO_SMTP_HOST=smtp.example.com\n"
+        "MAILAUTO_FROM_NAME=Candidate\n"
+        "MAILAUTO_FROM_EMAIL=candidate@example.com\n",
+        encoding="utf-8",
+    )
+    resume = tmp_path / "resume.pdf"
+    resume.write_bytes(b"%PDF-1.4 my-resume")
+
+    jobs_csv = tmp_path / "jobs.csv"
+    jobs_csv.write_text(
+        "mail id,Subject,body\n"
+        'hr@company1.example,Backend Role,"Hi Company 1,\nAttached is my resume."\n'
+        'jobs@company2.example,Platform Role,"Hi Company 2,\nPlease see attached."\n',
+        encoding="utf-8",
+    )
+
+    res_dry = runner.invoke(
+        app,
+        [
+            "send-csv",
+            str(jobs_csv),
+            "--resume",
+            str(resume),
+            "--dry-run",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_dry.exit_code == 0
+    assert "Backend Role" in res_dry.stdout
+    assert "resume.pdf" in res_dry.stdout
+
+    sent_messages = []
+
+    class DummyTransport:
+        def __init__(self, smtp_cfg):
+            self.smtp_cfg = smtp_cfg
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def send_message(self, msg):
+            sent_messages.append(msg)
+
+    import mail_automation.sender as sender_mod
+
+    monkeypatch.setattr(sender_mod, "SmtpTransport", DummyTransport)
+    monkeypatch.setattr(
+        "mail_automation.cli.run_campaign_send",
+        lambda **kwargs: sender_mod.run_campaign_send(
+            **{**kwargs, "transport_factory": DummyTransport, "sleep_fn": lambda _: None}
+        ),
+    )
+
+    res_send = runner.invoke(
+        app,
+        [
+            "send-csv",
+            str(jobs_csv),
+            "--resume",
+            str(resume),
+            "--campaign",
+            "job-batch-1",
+            "--yes",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_send.exit_code == 0
+    assert len(sent_messages) == 2
+    assert [m["To"] for m in sent_messages] == [
+        "hr@company1.example",
+        "jobs@company2.example",
+    ]
+    assert [m["Subject"] for m in sent_messages] == ["Backend Role", "Platform Role"]
+    for msg in sent_messages:
+        assert msg["List-Unsubscribe"] is None
+        atts = [(p.get_filename(), p.get_payload(decode=True)) for p in msg.iter_attachments()]
+        assert atts == [("resume.pdf", b"%PDF-1.4 my-resume")]
