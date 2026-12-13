@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from mail_automation.models import Recipient, SenderIdentity
-from mail_automation.templates import (
+from pyoutbox.models import Recipient, SenderIdentity
+from pyoutbox.templates import (
     CampaignTemplateError,
     html_to_plain_text,
     render_campaign_message,
@@ -61,7 +61,7 @@ def test_marketing_email_requires_unsubscribe_in_body_and_config() -> None:
             transactional=False,
         )
 
-    with pytest.raises(CampaignTemplateError, match="MAILAUTO_UNSUBSCRIBE_URL"):
+    with pytest.raises(CampaignTemplateError, match="PYOUTBOX_UNSUBSCRIBE_URL"):
         render_campaign_message(
             subject_template="Promo",
             html_template=None,

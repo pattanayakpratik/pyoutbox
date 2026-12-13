@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mail_automation.accounts import (
+from pyoutbox.accounts import (
     AccountStoreError,
     build_account_profile,
     list_accounts,
@@ -14,8 +14,8 @@ from mail_automation.accounts import (
     set_default_account,
     upsert_account,
 )
-from mail_automation.config import load_config
-from mail_automation.providers import detect_provider, get_provider_preset
+from pyoutbox.config import load_config
+from pyoutbox.providers import detect_provider, get_provider_preset
 
 
 def test_provider_detection_and_presets() -> None:

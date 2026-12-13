@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from mail_automation.models import ImportReport, Recipient
+from pyoutbox.models import ImportReport, Recipient
 
 EMAIL_REGEX = re.compile(
     r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@"
@@ -85,7 +85,7 @@ def check_domain_mx(domain: str) -> bool:
     except ImportError as exc:
         raise RecipientImportError(
             "MX verification requires optional dependency 'dnspython'. "
-            "Install with: pip install 'mail-automation[mx]'"
+            "Install with: pip install 'pyoutbox[mx]'"
         ) from exc
 
     try:

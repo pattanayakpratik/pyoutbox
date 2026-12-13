@@ -6,7 +6,7 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from mail_automation.cli import app
+from pyoutbox.cli import app
 
 runner = CliRunner()
 
@@ -21,9 +21,9 @@ def test_cli_workflow_init_import_preview_dry_run_and_suppress(tmp_path: Path) -
     db_path = tmp_path / "cli.db"
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "MAILAUTO_FROM_NAME=Acme\n"
-        "MAILAUTO_FROM_EMAIL=news@acme.example\n"
-        "MAILAUTO_UNSUBSCRIBE_URL=https://acme.example/unsub?e={{email}}\n",
+        "PYOUTBOX_FROM_NAME=Acme\n"
+        "PYOUTBOX_FROM_EMAIL=news@acme.example\n"
+        "PYOUTBOX_UNSUBSCRIBE_URL=https://acme.example/unsub?e={{email}}\n",
         encoding="utf-8",
     )
     recipients_csv = tmp_path / "recipients.csv"
@@ -99,7 +99,7 @@ def test_cli_direct_csv_mail_id_subject_body_attachment(tmp_path: Path) -> None:
     db_path = tmp_path / "direct.db"
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "MAILAUTO_FROM_NAME=Acme\nMAILAUTO_FROM_EMAIL=news@acme.example\n",
+        "PYOUTBOX_FROM_NAME=Acme\nPYOUTBOX_FROM_EMAIL=news@acme.example\n",
         encoding="utf-8",
     )
     att_file = tmp_path / "guide.txt"
@@ -150,9 +150,9 @@ def test_cli_send_csv_with_shared_resume_dry_run_and_send(
     db_path = tmp_path / "jobs.db"
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "MAILAUTO_SMTP_HOST=smtp.example.com\n"
-        "MAILAUTO_FROM_NAME=Candidate\n"
-        "MAILAUTO_FROM_EMAIL=candidate@example.com\n",
+        "PYOUTBOX_SMTP_HOST=smtp.example.com\n"
+        "PYOUTBOX_FROM_NAME=Candidate\n"
+        "PYOUTBOX_FROM_EMAIL=candidate@example.com\n",
         encoding="utf-8",
     )
     resume = tmp_path / "resume.pdf"
@@ -199,11 +199,11 @@ def test_cli_send_csv_with_shared_resume_dry_run_and_send(
         def send_message(self, msg):
             sent_messages.append(msg)
 
-    import mail_automation.sender as sender_mod
+    import pyoutbox.sender as sender_mod
 
     monkeypatch.setattr(sender_mod, "SmtpTransport", DummyTransport)
     monkeypatch.setattr(
-        "mail_automation.cli.run_campaign_send",
+        "pyoutbox.cli.run_campaign_send",
         lambda **kwargs: sender_mod.run_campaign_send(
             **{**kwargs, "transport_factory": DummyTransport, "sleep_fn": lambda _: None}
         ),
@@ -242,11 +242,11 @@ def test_cli_drafts_csv_creates_drafts_without_sending(tmp_path: Path, monkeypat
     db_path = tmp_path / "drafts.db"
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
-        "MAILAUTO_SMTP_USERNAME=candidate@gmail.com\n"
-        "MAILAUTO_SMTP_PASSWORD=secret\n"
-        "MAILAUTO_FROM_NAME=Candidate\n"
-        "MAILAUTO_FROM_EMAIL=candidate@gmail.com\n",
+        "PYOUTBOX_SMTP_HOST=smtp.gmail.com\n"
+        "PYOUTBOX_SMTP_USERNAME=candidate@gmail.com\n"
+        "PYOUTBOX_SMTP_PASSWORD=secret\n"
+        "PYOUTBOX_FROM_NAME=Candidate\n"
+        "PYOUTBOX_FROM_EMAIL=candidate@gmail.com\n",
         encoding="utf-8",
     )
     resume = tmp_path / "resume.pdf"
@@ -273,10 +273,10 @@ def test_cli_drafts_csv_creates_drafts_without_sending(tmp_path: Path, monkeypat
         def send_message(self, msg):
             drafted_messages.append(msg)
 
-    import mail_automation.sender as sender_mod
+    import pyoutbox.sender as sender_mod
 
     monkeypatch.setattr(
-        "mail_automation.cli.run_campaign_send",
+        "pyoutbox.cli.run_campaign_send",
         lambda **kwargs: sender_mod.run_campaign_send(
             **{
                 **kwargs,
@@ -323,7 +323,7 @@ def test_cli_drafts_csv_creates_drafts_without_sending(tmp_path: Path, monkeypat
             sent_after_draft.append(msg)
 
     monkeypatch.setattr(
-        "mail_automation.cli.run_campaign_send",
+        "pyoutbox.cli.run_campaign_send",
         lambda **kwargs: sender_mod.run_campaign_send(
             **{
                 **kwargs,
@@ -355,8 +355,8 @@ def test_cli_fast_flag_zeroes_delays(tmp_path: Path, monkeypatch) -> None:
     db_path = tmp_path / "fast.db"
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
-        "MAILAUTO_FROM_EMAIL=candidate@gmail.com\n",
+        "PYOUTBOX_SMTP_HOST=smtp.gmail.com\n"
+        "PYOUTBOX_FROM_EMAIL=candidate@gmail.com\n",
         encoding="utf-8",
     )
     csv_file = tmp_path / "jobs.csv"
@@ -366,11 +366,11 @@ def test_cli_fast_flag_zeroes_delays(tmp_path: Path, monkeypatch) -> None:
 
     def fake_run(**kwargs):
         captured.update(kwargs)
-        from mail_automation.models import SendSummary
+        from pyoutbox.models import SendSummary
 
         return SendSummary("c", 1, 1, 1, 0, 0, False, False, False)
 
-    monkeypatch.setattr("mail_automation.cli.run_campaign_send", fake_run)
+    monkeypatch.setattr("pyoutbox.cli.run_campaign_send", fake_run)
 
     res = runner.invoke(
         app,
@@ -393,11 +393,11 @@ def test_cli_fast_flag_zeroes_delays(tmp_path: Path, monkeypatch) -> None:
 def test_cli_quick_send_and_server_drafts(tmp_path: Path, monkeypatch) -> None:
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
-        "MAILAUTO_SMTP_USERNAME=me@gmail.com\n"
-        "MAILAUTO_SMTP_PASSWORD=pw\n"
-        "MAILAUTO_FROM_NAME=Me\n"
-        "MAILAUTO_FROM_EMAIL=me@gmail.com\n",
+        "PYOUTBOX_SMTP_HOST=smtp.gmail.com\n"
+        "PYOUTBOX_SMTP_USERNAME=me@gmail.com\n"
+        "PYOUTBOX_SMTP_PASSWORD=pw\n"
+        "PYOUTBOX_FROM_NAME=Me\n"
+        "PYOUTBOX_FROM_EMAIL=me@gmail.com\n",
         encoding="utf-8",
     )
     att = tmp_path / "resume.pdf"
@@ -426,7 +426,7 @@ def test_cli_quick_send_and_server_drafts(tmp_path: Path, monkeypatch) -> None:
     assert "Quick Hello" in res_dry.stdout
     assert "cc@example.com" in res_dry.stdout
 
-    from mail_automation.imap_client import ServerDraftSummary
+    from pyoutbox.imap_client import ServerDraftSummary
 
     class FakeImapCli:
         def __init__(self, cfg):
@@ -450,13 +450,13 @@ def test_cli_quick_send_and_server_drafts(tmp_path: Path, monkeypatch) -> None:
                 )
             ]
 
-    monkeypatch.setattr("mail_automation.cli.ImapDraftTransport", FakeImapCli)
+    monkeypatch.setattr("pyoutbox.cli.ImapDraftTransport", FakeImapCli)
     res_list = runner.invoke(app, ["drafts", "list", "--env-file", str(env_path)])
     assert res_list.exit_code == 0
     assert "Manual Gmail Draft" in res_list.stdout
 
     monkeypatch.setattr(
-        "mail_automation.cli.send_server_drafts",
+        "pyoutbox.cli.send_server_drafts",
         lambda **kwargs: (1, 0, []),
     )
     res_send = runner.invoke(
@@ -469,16 +469,16 @@ def test_cli_quick_send_and_server_drafts(tmp_path: Path, monkeypatch) -> None:
 def test_cli_account_import_env_and_list(tmp_path: Path, monkeypatch) -> None:
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
-        "MAILAUTO_SMTP_USERNAME=me@gmail.com\n"
-        "MAILAUTO_SMTP_PASSWORD=pw\n"
-        "MAILAUTO_FROM_NAME=Me\n"
-        "MAILAUTO_FROM_EMAIL=me@gmail.com\n",
+        "PYOUTBOX_SMTP_HOST=smtp.gmail.com\n"
+        "PYOUTBOX_SMTP_USERNAME=me@gmail.com\n"
+        "PYOUTBOX_SMTP_PASSWORD=pw\n"
+        "PYOUTBOX_FROM_NAME=Me\n"
+        "PYOUTBOX_FROM_EMAIL=me@gmail.com\n",
         encoding="utf-8",
     )
     accounts_path = tmp_path / "accounts.json"
-    monkeypatch.setattr("mail_automation.accounts.DEFAULT_ACCOUNTS_PATH", accounts_path)
-    monkeypatch.setattr("mail_automation.config.DEFAULT_ACCOUNTS_PATH", accounts_path)
+    monkeypatch.setattr("pyoutbox.accounts.DEFAULT_ACCOUNTS_PATH", accounts_path)
+    monkeypatch.setattr("pyoutbox.config.DEFAULT_ACCOUNTS_PATH", accounts_path)
     monkeypatch.chdir(tmp_path)
 
     res_list_before = runner.invoke(app, ["account", "list"])
@@ -500,8 +500,8 @@ def test_cli_account_import_env_and_list(tmp_path: Path, monkeypatch) -> None:
 def test_cli_send_file_and_quick_send_from_txt(tmp_path: Path) -> None:
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
-        "MAILAUTO_FROM_EMAIL=me@gmail.com\n",
+        "PYOUTBOX_SMTP_HOST=smtp.gmail.com\n"
+        "PYOUTBOX_FROM_EMAIL=me@gmail.com\n",
         encoding="utf-8",
     )
     att = tmp_path / "resume.pdf"

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from mail_automation.single_mail import SingleMailParseError, load_single_mail_file
+from pyoutbox.single_mail import SingleMailParseError, load_single_mail_file
 
 
 def test_parse_txt_with_headers_and_body_only(tmp_path: Path) -> None:

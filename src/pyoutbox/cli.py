@@ -15,8 +15,8 @@ from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 from rich.table import Table
 
-from mail_automation import __version__
-from mail_automation.accounts import (
+from pyoutbox import __version__
+from pyoutbox.accounts import (
     AccountStoreError,
     build_account_profile,
     list_accounts,
@@ -24,10 +24,10 @@ from mail_automation.accounts import (
     set_default_account,
     upsert_account,
 )
-from mail_automation.config import ConfigError, load_config, resolve_env_file
-from mail_automation.db import MailDatabase
-from mail_automation.imap_client import ImapDraftTransport
-from mail_automation.models import (
+from pyoutbox.config import ConfigError, load_config, resolve_env_file
+from pyoutbox.db import MailDatabase
+from pyoutbox.imap_client import ImapDraftTransport
+from pyoutbox.models import (
     AppConfig,
     ImportReport,
     Recipient,
@@ -35,22 +35,22 @@ from mail_automation.models import (
     SendSummary,
     SuppressionReason,
 )
-from mail_automation.recipients import (
+from pyoutbox.recipients import (
     RecipientImportError,
     export_recipients,
     load_recipients,
     normalize_email,
     parse_recipient_emails,
 )
-from mail_automation.sender import (
+from pyoutbox.sender import (
     CampaignSendError,
     run_campaign_send,
     send_quick_email,
     send_server_drafts,
     send_test_email,
 )
-from mail_automation.single_mail import SingleMailParseError, load_single_mail_file
-from mail_automation.templates import (
+from pyoutbox.single_mail import SingleMailParseError, load_single_mail_file
+from pyoutbox.templates import (
     CampaignTemplateError,
     load_template_text,
     render_campaign_message,
@@ -233,14 +233,14 @@ def init(
                 target_env.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
             else:
                 target_env.write_text(
-                    "MAILAUTO_SMTP_HOST=smtp.example.com\n"
-                    "MAILAUTO_SMTP_PORT=587\n"
-                    "MAILAUTO_SMTP_USERNAME=\n"
-                    "MAILAUTO_SMTP_PASSWORD=\n"
-                    "MAILAUTO_SMTP_SECURITY=starttls\n"
-                    "MAILAUTO_FROM_NAME=Your Organization\n"
-                    "MAILAUTO_FROM_EMAIL=newsletter@example.com\n"
-                    "MAILAUTO_UNSUBSCRIBE_URL=https://example.com/unsubscribe?email={{email}}\n",
+                    "PYOUTBOX_SMTP_HOST=smtp.example.com\n"
+                    "PYOUTBOX_SMTP_PORT=587\n"
+                    "PYOUTBOX_SMTP_USERNAME=\n"
+                    "PYOUTBOX_SMTP_PASSWORD=\n"
+                    "PYOUTBOX_SMTP_SECURITY=starttls\n"
+                    "PYOUTBOX_FROM_NAME=Your Organization\n"
+                    "PYOUTBOX_FROM_EMAIL=newsletter@example.com\n"
+                    "PYOUTBOX_UNSUBSCRIBE_URL=https://example.com/unsubscribe?email={{email}}\n",
                     encoding="utf-8",
                 )
             console.print(f"[green]Created starter env file:[/green] {target_env}")

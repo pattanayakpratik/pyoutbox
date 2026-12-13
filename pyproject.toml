@@ -22,8 +22,7 @@ dev = [
 ]
 
 [project.scripts]
-pyoutbox = "mail_automation.cli:app"
-mailauto = "mail_automation.cli:app"
+pyoutbox = "pyoutbox.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -12,8 +12,8 @@ from email.message import EmailMessage
 from types import TracebackType
 from typing import Sequence
 
-from mail_automation.models import ImapConfig
-from mail_automation.smtp_client import SmtpDeliveryError
+from pyoutbox.models import ImapConfig
+from pyoutbox.smtp_client import SmtpDeliveryError
 
 _LIST_LINE_RE = re.compile(r'^\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$')
 _UID_RE = re.compile(r"\bUID\s+(\d+)\b", re.IGNORECASE)

@@ -5,8 +5,8 @@ from __future__ import annotations
 from email.message import EmailMessage
 from unittest.mock import MagicMock
 
-from mail_automation.imap_client import ImapDraftTransport, parse_drafts_mailbox
-from mail_automation.models import ImapConfig
+from pyoutbox.imap_client import ImapDraftTransport, parse_drafts_mailbox
+from pyoutbox.models import ImapConfig
 
 
 def test_parse_drafts_mailbox_uses_special_use_flag() -> None:

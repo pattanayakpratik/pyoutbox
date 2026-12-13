@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from mail_automation.recipients import (
+from pyoutbox.recipients import (
     RecipientImportError,
     export_recipients,
     is_valid_email,

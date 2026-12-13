@@ -10,7 +10,7 @@ from typing import Any
 
 from jinja2 import Environment, StrictUndefined, TemplateError as JinjaTemplateError
 
-from mail_automation.models import Recipient, SenderIdentity
+from pyoutbox.models import Recipient, SenderIdentity
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _STYLE_SCRIPT_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
@@ -151,8 +151,8 @@ def render_campaign_message(
     if not transactional:
         if not unsub_url and not unsub_email:
             raise CampaignTemplateError(
-                "Marketing emails require MAILAUTO_UNSUBSCRIBE_URL or "
-                "MAILAUTO_UNSUBSCRIBE_EMAIL (or use --transactional for service updates)."
+                "Marketing emails require PYOUTBOX_UNSUBSCRIBE_URL or "
+                "PYOUTBOX_UNSUBSCRIBE_EMAIL (or use --transactional for service updates)."
             )
         combined_body = f"{rendered_text}\n{rendered_html or ''}".lower()
         if "unsubscribe" not in combined_body:

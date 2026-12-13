@@ -1,4 +1,4 @@
-"""Named email account profile management stored in ~/.mailauto/accounts.json."""
+"""Named email account profile management stored in ~/.pyoutbox/accounts.json."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mail_automation.models import SecurityMode
-from mail_automation.providers import detect_provider, get_provider_preset
+from pyoutbox.models import SecurityMode
+from pyoutbox.providers import detect_provider, get_provider_preset
 
-DEFAULT_ACCOUNTS_PATH = Path.home() / ".mailauto" / "accounts.json"
+DEFAULT_ACCOUNTS_PATH = Path.home() / ".pyoutbox" / "accounts.json"
 
 
 class AccountStoreError(ValueError):
@@ -38,28 +38,28 @@ class AccountProfile:
     unsubscribe_email: str | None = None
 
     def to_env_dict(self) -> dict[str, str]:
-        """Convert profile fields into MAILAUTO_* key-value pairs."""
+        """Convert profile fields into PYOUTBOX_* key-value pairs."""
         data = {
-            "MAILAUTO_SMTP_HOST": self.smtp_host,
-            "MAILAUTO_SMTP_PORT": str(self.smtp_port),
-            "MAILAUTO_SMTP_USERNAME": self.username,
-            "MAILAUTO_SMTP_PASSWORD": self.password,
-            "MAILAUTO_SMTP_SECURITY": self.smtp_security,
-            "MAILAUTO_IMAP_HOST": self.imap_host,
-            "MAILAUTO_IMAP_PORT": str(self.imap_port),
-            "MAILAUTO_IMAP_USERNAME": self.username,
-            "MAILAUTO_IMAP_PASSWORD": self.password,
-            "MAILAUTO_FROM_NAME": self.from_name,
-            "MAILAUTO_FROM_EMAIL": self.email,
+            "PYOUTBOX_SMTP_HOST": self.smtp_host,
+            "PYOUTBOX_SMTP_PORT": str(self.smtp_port),
+            "PYOUTBOX_SMTP_USERNAME": self.username,
+            "PYOUTBOX_SMTP_PASSWORD": self.password,
+            "PYOUTBOX_SMTP_SECURITY": self.smtp_security,
+            "PYOUTBOX_IMAP_HOST": self.imap_host,
+            "PYOUTBOX_IMAP_PORT": str(self.imap_port),
+            "PYOUTBOX_IMAP_USERNAME": self.username,
+            "PYOUTBOX_IMAP_PASSWORD": self.password,
+            "PYOUTBOX_FROM_NAME": self.from_name,
+            "PYOUTBOX_FROM_EMAIL": self.email,
         }
         if self.reply_to:
-            data["MAILAUTO_REPLY_TO"] = self.reply_to
+            data["PYOUTBOX_REPLY_TO"] = self.reply_to
         if self.drafts_mailbox:
-            data["MAILAUTO_IMAP_DRAFTS_MAILBOX"] = self.drafts_mailbox
+            data["PYOUTBOX_IMAP_DRAFTS_MAILBOX"] = self.drafts_mailbox
         if self.unsubscribe_url:
-            data["MAILAUTO_UNSUBSCRIBE_URL"] = self.unsubscribe_url
+            data["PYOUTBOX_UNSUBSCRIBE_URL"] = self.unsubscribe_url
         if self.unsubscribe_email:
-            data["MAILAUTO_UNSUBSCRIBE_EMAIL"] = self.unsubscribe_email
+            data["PYOUTBOX_UNSUBSCRIBE_EMAIL"] = self.unsubscribe_email
         return data
 
     def to_dict(self) -> dict[str, Any]:

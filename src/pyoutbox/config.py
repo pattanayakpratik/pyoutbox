@@ -8,17 +8,17 @@ from typing import Mapping
 
 from dotenv import dotenv_values
 
-from mail_automation.accounts import (
+from pyoutbox.accounts import (
     DEFAULT_ACCOUNTS_PATH,
     AccountStoreError,
     get_account,
 )
-from mail_automation.models import AppConfig, ImapConfig, SecurityMode, SenderIdentity, SmtpConfig
-from mail_automation.providers import detect_provider, get_provider_preset
+from pyoutbox.models import AppConfig, ImapConfig, SecurityMode, SenderIdentity, SmtpConfig
+from pyoutbox.providers import detect_provider, get_provider_preset
 
-DEFAULT_DB_PATH = Path("mailauto.db")
-DEFAULT_USER_DB_PATH = Path.home() / ".mailauto" / "mailauto.db"
-GLOBAL_ENV_PATH = Path.home() / ".mailauto" / ".env"
+DEFAULT_DB_PATH = Path("pyoutbox.db")
+DEFAULT_USER_DB_PATH = Path.home() / ".pyoutbox" / "pyoutbox.db"
+GLOBAL_ENV_PATH = Path.home() / ".pyoutbox" / ".env"
 PROJECT_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 VALID_SECURITY_MODES: tuple[SecurityMode, ...] = ("starttls", "ssl", "none")
 
@@ -53,12 +53,12 @@ def _read_env_sources(
         except AccountStoreError as exc:
             raise ConfigError(str(exc)) from exc
         assert acct is not None
-        # Still honor MAILAUTO_DB_PATH from .env if present
+        # Still honor PYOUTBOX_DB_PATH from .env if present
         fallback_env = resolve_env_file(env_file)
         if fallback_env.exists():
-            db_val = dotenv_values(fallback_env).get("MAILAUTO_DB_PATH")
+            db_val = dotenv_values(fallback_env).get("PYOUTBOX_DB_PATH")
             if db_val:
-                merged["MAILAUTO_DB_PATH"] = db_val
+                merged["PYOUTBOX_DB_PATH"] = db_val
         merged.update(acct.to_env_dict())
     elif env_file is not None:
         if env_file.exists():
@@ -75,9 +75,9 @@ def _read_env_sources(
         if default_acct is not None:
             fallback_env = resolve_env_file(None)
             if fallback_env.exists():
-                db_val = dotenv_values(fallback_env).get("MAILAUTO_DB_PATH")
+                db_val = dotenv_values(fallback_env).get("PYOUTBOX_DB_PATH")
                 if db_val:
-                    merged["MAILAUTO_DB_PATH"] = db_val
+                    merged["PYOUTBOX_DB_PATH"] = db_val
             merged.update(default_acct.to_env_dict())
         else:
             target_env = resolve_env_file(None)
@@ -117,78 +117,78 @@ def load_config(
         env_file, environ, profile=profile, accounts_file=accounts_file
     )
 
-    raw_db = env.get("MAILAUTO_DB_PATH", "").strip()
+    raw_db = env.get("PYOUTBOX_DB_PATH", "").strip()
     db_path = db_path_override or (Path(raw_db) if raw_db else DEFAULT_DB_PATH)
 
-    from_name = env.get("MAILAUTO_FROM_NAME", "").strip()
-    from_email = env.get("MAILAUTO_FROM_EMAIL", "").strip()
-    reply_to = env.get("MAILAUTO_REPLY_TO", "").strip() or None
-    unsubscribe_url = env.get("MAILAUTO_UNSUBSCRIBE_URL", "").strip() or None
-    unsubscribe_email = env.get("MAILAUTO_UNSUBSCRIBE_EMAIL", "").strip() or None
+    from_name = env.get("PYOUTBOX_FROM_NAME", "").strip()
+    from_email = env.get("PYOUTBOX_FROM_EMAIL", "").strip()
+    reply_to = env.get("PYOUTBOX_REPLY_TO", "").strip() or None
+    unsubscribe_url = env.get("PYOUTBOX_UNSUBSCRIBE_URL", "").strip() or None
+    unsubscribe_email = env.get("PYOUTBOX_UNSUBSCRIBE_EMAIL", "").strip() or None
 
     detected_provider = detect_provider(from_email) if from_email else None
     preset = get_provider_preset(detected_provider) if detected_provider else None
 
-    host = env.get("MAILAUTO_SMTP_HOST", "").strip() or (preset.smtp_host if preset else "")
-    raw_port = env.get("MAILAUTO_SMTP_PORT", "").strip() or (
+    host = env.get("PYOUTBOX_SMTP_HOST", "").strip() or (preset.smtp_host if preset else "")
+    raw_port = env.get("PYOUTBOX_SMTP_PORT", "").strip() or (
         str(preset.smtp_port) if preset else "587"
     )
     try:
         port = int(raw_port)
     except ValueError as exc:
-        raise ConfigError(f"Invalid MAILAUTO_SMTP_PORT: {raw_port!r}") from exc
+        raise ConfigError(f"Invalid PYOUTBOX_SMTP_PORT: {raw_port!r}") from exc
     if not (1 <= port <= 65535):
-        raise ConfigError(f"MAILAUTO_SMTP_PORT out of range (1-65535): {port}")
+        raise ConfigError(f"PYOUTBOX_SMTP_PORT out of range (1-65535): {port}")
 
     raw_security = (
-        env.get("MAILAUTO_SMTP_SECURITY", "").strip().lower()
+        env.get("PYOUTBOX_SMTP_SECURITY", "").strip().lower()
         or (preset.smtp_security if preset else "starttls")
     )
     if raw_security not in VALID_SECURITY_MODES:
         raise ConfigError(
-            f"Invalid MAILAUTO_SMTP_SECURITY: {raw_security!r}. "
+            f"Invalid PYOUTBOX_SMTP_SECURITY: {raw_security!r}. "
             f"Expected one of: {', '.join(VALID_SECURITY_MODES)}."
         )
     security: SecurityMode = raw_security  # type: ignore[assignment]
 
-    raw_timeout = env.get("MAILAUTO_SMTP_TIMEOUT", "30").strip()
+    raw_timeout = env.get("PYOUTBOX_SMTP_TIMEOUT", "30").strip()
     try:
         timeout = float(raw_timeout)
     except ValueError as exc:
-        raise ConfigError(f"Invalid MAILAUTO_SMTP_TIMEOUT: {raw_timeout!r}") from exc
+        raise ConfigError(f"Invalid PYOUTBOX_SMTP_TIMEOUT: {raw_timeout!r}") from exc
     if timeout <= 0:
-        raise ConfigError("MAILAUTO_SMTP_TIMEOUT must be positive.")
+        raise ConfigError("PYOUTBOX_SMTP_TIMEOUT must be positive.")
 
-    username = env.get("MAILAUTO_SMTP_USERNAME", "").strip() or from_email
-    password = env.get("MAILAUTO_SMTP_PASSWORD", "")
+    username = env.get("PYOUTBOX_SMTP_USERNAME", "").strip() or from_email
+    password = env.get("PYOUTBOX_SMTP_PASSWORD", "")
 
     if require_smtp and not host:
-        raise ConfigError("MAILAUTO_SMTP_HOST is required for sending email.")
+        raise ConfigError("PYOUTBOX_SMTP_HOST is required for sending email.")
 
     if require_sender and not from_email:
-        raise ConfigError("MAILAUTO_FROM_EMAIL is required to identify the sender.")
+        raise ConfigError("PYOUTBOX_FROM_EMAIL is required to identify the sender.")
 
     imap_host = (
-        env.get("MAILAUTO_IMAP_HOST", "").strip()
+        env.get("PYOUTBOX_IMAP_HOST", "").strip()
         or (preset.imap_host if preset else "")
         or _derive_imap_host(host)
     )
-    raw_imap_port = env.get("MAILAUTO_IMAP_PORT", "").strip() or (
+    raw_imap_port = env.get("PYOUTBOX_IMAP_PORT", "").strip() or (
         str(preset.imap_port) if preset else "993"
     )
     try:
         imap_port = int(raw_imap_port)
     except ValueError as exc:
-        raise ConfigError(f"Invalid MAILAUTO_IMAP_PORT: {raw_imap_port!r}") from exc
+        raise ConfigError(f"Invalid PYOUTBOX_IMAP_PORT: {raw_imap_port!r}") from exc
     if not (1 <= imap_port <= 65535):
-        raise ConfigError(f"MAILAUTO_IMAP_PORT out of range (1-65535): {imap_port}")
+        raise ConfigError(f"PYOUTBOX_IMAP_PORT out of range (1-65535): {imap_port}")
 
-    imap_username = env.get("MAILAUTO_IMAP_USERNAME", "").strip() or username
-    imap_password = env.get("MAILAUTO_IMAP_PASSWORD", "") or password
-    imap_drafts_mailbox = env.get("MAILAUTO_IMAP_DRAFTS_MAILBOX", "").strip() or None
+    imap_username = env.get("PYOUTBOX_IMAP_USERNAME", "").strip() or username
+    imap_password = env.get("PYOUTBOX_IMAP_PASSWORD", "") or password
+    imap_drafts_mailbox = env.get("PYOUTBOX_IMAP_DRAFTS_MAILBOX", "").strip() or None
 
     if require_imap and not imap_host:
-        raise ConfigError("MAILAUTO_IMAP_HOST (or MAILAUTO_SMTP_HOST) is required for saving drafts.")
+        raise ConfigError("PYOUTBOX_IMAP_HOST (or PYOUTBOX_SMTP_HOST) is required for saving drafts.")
 
     return AppConfig(
         smtp=SmtpConfig(

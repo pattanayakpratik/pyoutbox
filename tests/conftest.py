@@ -11,6 +11,6 @@ import pytest
 def _isolate_user_home_configs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     isolated_accounts = tmp_path / "_isolated_home" / "accounts.json"
     isolated_global_env = tmp_path / "_isolated_home" / ".env"
-    monkeypatch.setattr("mail_automation.accounts.DEFAULT_ACCOUNTS_PATH", isolated_accounts)
-    monkeypatch.setattr("mail_automation.config.DEFAULT_ACCOUNTS_PATH", isolated_accounts)
-    monkeypatch.setattr("mail_automation.config.GLOBAL_ENV_PATH", isolated_global_env)
+    monkeypatch.setattr("pyoutbox.accounts.DEFAULT_ACCOUNTS_PATH", isolated_accounts)
+    monkeypatch.setattr("pyoutbox.config.DEFAULT_ACCOUNTS_PATH", isolated_accounts)
+    monkeypatch.setattr("pyoutbox.config.GLOBAL_ENV_PATH", isolated_global_env)

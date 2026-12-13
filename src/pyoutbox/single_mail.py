@@ -12,7 +12,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
-from mail_automation.recipients import parse_recipient_emails
+from pyoutbox.recipients import parse_recipient_emails
 
 _HEADER_LINE_RE = re.compile(
     r"^(to|cc|bcc|subject|attach|attachment|attachments|resume|inline)\s*:\s*(.+)$",

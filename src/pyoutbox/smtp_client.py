@@ -11,8 +11,8 @@ from pathlib import Path
 from types import TracebackType
 from typing import Protocol, Sequence
 
-from mail_automation.models import Recipient, SenderIdentity, SmtpConfig
-from mail_automation.templates import RenderedMessage
+from pyoutbox.models import Recipient, SenderIdentity, SmtpConfig
+from pyoutbox.templates import RenderedMessage
 
 
 class SmtpDeliveryError(RuntimeError):

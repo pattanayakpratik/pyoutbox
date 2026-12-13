@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from mail_automation.db import MailDatabase
-from mail_automation.models import Recipient
+from pyoutbox.db import MailDatabase
+from pyoutbox.models import Recipient
 
 
 def test_campaign_and_delivery_lifecycle(tmp_path: Path) -> None:

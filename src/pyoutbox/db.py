@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from mail_automation.models import (
+from pyoutbox.models import (
     Campaign,
     CampaignStatus,
     DeliveryRecord,

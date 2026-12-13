@@ -9,9 +9,9 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Callable, Sequence
 
-from mail_automation.db import MailDatabase
-from mail_automation.imap_client import ImapDraftTransport
-from mail_automation.models import (
+from pyoutbox.db import MailDatabase
+from pyoutbox.imap_client import ImapDraftTransport
+from pyoutbox.models import (
     AppConfig,
     DeliveryRecord,
     ImapConfig,
@@ -19,14 +19,14 @@ from mail_automation.models import (
     SendSummary,
     SmtpConfig,
 )
-from mail_automation.smtp_client import (
+from pyoutbox.smtp_client import (
     MailTransport,
     SmtpDeliveryError,
     SmtpTransport,
     _load_media,
     build_mime_message,
 )
-from mail_automation.templates import load_template_text, render_campaign_message
+from pyoutbox.templates import load_template_text, render_campaign_message
 
 TransportFactory = Callable[[SmtpConfig], MailTransport]
 DraftTransportFactory = Callable[[ImapConfig], MailTransport]
@@ -97,9 +97,9 @@ def send_test_email(
 ) -> None:
     """Render and send a single test email via SMTP."""
     if not config.sender.from_email:
-        raise CampaignSendError("MAILAUTO_FROM_EMAIL must be configured.")
+        raise CampaignSendError("PYOUTBOX_FROM_EMAIL must be configured.")
     if not config.smtp.host:
-        raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
+        raise CampaignSendError("PYOUTBOX_SMTP_HOST must be configured.")
 
     html_tpl = load_template_text(html_template_path, "HTML")
     text_tpl = load_template_text(text_template_path, "text")
@@ -122,7 +122,7 @@ def send_test_email(
         transactional=transactional,
     )
     if prefix_subject and sample_subject and not rendered.subject.startswith("[TEST] "):
-        from mail_automation.templates import RenderedMessage
+        from pyoutbox.templates import RenderedMessage
 
         rendered = RenderedMessage(
             subject=f"[TEST] {rendered.subject}",
@@ -161,12 +161,12 @@ def send_quick_email(
 ) -> EmailMessage:
     """Build and send (or save as draft) a single ad-hoc email without a CSV."""
     if not config.sender.from_email:
-        raise CampaignSendError("MAILAUTO_FROM_EMAIL must be configured.")
+        raise CampaignSendError("PYOUTBOX_FROM_EMAIL must be configured.")
     if not dry_run:
         if draft_mode and not config.imap.host:
-            raise CampaignSendError("MAILAUTO_IMAP_HOST (or MAILAUTO_SMTP_HOST) must be configured.")
+            raise CampaignSendError("PYOUTBOX_IMAP_HOST (or PYOUTBOX_SMTP_HOST) must be configured.")
         if not draft_mode and not config.smtp.host:
-            raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
+            raise CampaignSendError("PYOUTBOX_SMTP_HOST must be configured.")
 
     if pre_built_message is not None:
         mime_msg = pre_built_message
@@ -232,9 +232,9 @@ def send_server_drafts(
 ) -> tuple[int, int, list[str]]:
     """Fetch any existing drafts from IMAP Drafts, send them via SMTP, and delete sent UIDs."""
     if not config.imap.host:
-        raise CampaignSendError("MAILAUTO_IMAP_HOST (or MAILAUTO_SMTP_HOST) must be configured.")
+        raise CampaignSendError("PYOUTBOX_IMAP_HOST (or PYOUTBOX_SMTP_HOST) must be configured.")
     if not dry_run and not config.smtp.host:
-        raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
+        raise CampaignSendError("PYOUTBOX_SMTP_HOST must be configured.")
 
     with draft_transport_factory(config.imap) as imap_transport:
         raw_drafts = imap_transport.fetch_raw_drafts(uids)  # type: ignore[attr-defined]
@@ -310,12 +310,12 @@ def run_campaign_send(
         raise CampaignSendError(f"Campaign not found: {campaign_id}")
 
     if not config.sender.from_email:
-        raise CampaignSendError("MAILAUTO_FROM_EMAIL must be configured.")
+        raise CampaignSendError("PYOUTBOX_FROM_EMAIL must be configured.")
     if not dry_run:
         if draft_mode and not config.imap.host:
-            raise CampaignSendError("MAILAUTO_IMAP_HOST (or MAILAUTO_SMTP_HOST) must be configured.")
+            raise CampaignSendError("PYOUTBOX_IMAP_HOST (or PYOUTBOX_SMTP_HOST) must be configured.")
         if not draft_mode and not config.smtp.host:
-            raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
+            raise CampaignSendError("PYOUTBOX_SMTP_HOST must be configured.")
 
     html_tpl = load_template_text(
         Path(campaign.html_template_path) if campaign.html_template_path else None,

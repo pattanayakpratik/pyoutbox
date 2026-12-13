@@ -5,16 +5,16 @@ from __future__ import annotations
 from email.message import EmailMessage
 from pathlib import Path
 
-from mail_automation.db import MailDatabase
-from mail_automation.models import (
+from pyoutbox.db import MailDatabase
+from pyoutbox.models import (
     AppConfig,
     ImapConfig,
     Recipient,
     SenderIdentity,
     SmtpConfig,
 )
-from mail_automation.sender import run_campaign_send, send_test_email
-from mail_automation.smtp_client import SmtpDeliveryError
+from pyoutbox.sender import run_campaign_send, send_test_email
+from pyoutbox.smtp_client import SmtpDeliveryError
 
 
 class FakeTransport:
@@ -244,8 +244,8 @@ def test_send_per_row_subject_body_and_attachments(tmp_path: Path) -> None:
 
 
 def test_build_mime_message_multi_to_header() -> None:
-    from mail_automation.smtp_client import build_mime_message
-    from mail_automation.templates import RenderedMessage
+    from pyoutbox.smtp_client import build_mime_message
+    from pyoutbox.templates import RenderedMessage
 
     msg = build_mime_message(
         sender=SenderIdentity(from_name="Pratik", from_email="p@example.com"),
@@ -307,8 +307,8 @@ def test_run_campaign_draft_mode_marks_deliveries_drafted(tmp_path: Path) -> Non
 
 
 def test_attachment_cache_reads_file_once(tmp_path: Path, monkeypatch) -> None:
-    from mail_automation.smtp_client import build_mime_message
-    from mail_automation.templates import RenderedMessage
+    from pyoutbox.smtp_client import build_mime_message
+    from pyoutbox.templates import RenderedMessage
 
     att = tmp_path / "resume.pdf"
     att.write_bytes(b"%PDF-1.4 cached")
@@ -339,8 +339,8 @@ def test_attachment_cache_reads_file_once(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_build_mime_with_cc_bcc_and_inline_image(tmp_path: Path) -> None:
-    from mail_automation.smtp_client import build_mime_message
-    from mail_automation.templates import RenderedMessage
+    from pyoutbox.smtp_client import build_mime_message
+    from pyoutbox.templates import RenderedMessage
 
     logo = tmp_path / "logo.png"
     logo.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -369,7 +369,7 @@ def test_build_mime_with_cc_bcc_and_inline_image(tmp_path: Path) -> None:
 
 
 def test_send_quick_email_and_server_drafts(tmp_path: Path) -> None:
-    from mail_automation.sender import send_quick_email, send_server_drafts
+    from pyoutbox.sender import send_quick_email, send_server_drafts
 
     FakeTransport.sessions_opened = 0
     FakeTransport.sent_messages = []

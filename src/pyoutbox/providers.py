@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from mail_automation.models import SecurityMode
+from pyoutbox.models import SecurityMode
 
 
 @dataclass(frozen=True)
