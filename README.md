@@ -1,97 +1,117 @@
-# PyOutbox (`pyoutbox`)
+# PyOutbox
 
-A Python CLI for sending single or bulk tailored emails, rich HTML/text messages with CC/BCC & attachments, managing multiple email accounts/providers, and creating or sending mailbox drafts over **Standard SMTP & IMAP**.
+**PyOutbox** (`pyoutbox`) is a fast, multi-provider Python CLI and library for sending single or bulk tailored emails, managing multiple accounts, and creating or sending server-side drafts over standard **SMTP** and **IMAP**.
 
-## Features
-- **Multiple Providers & Account Profiles**: Built-in presets for **Gmail**, **Outlook/Office365**, **Yahoo**, **Zoho**, **iCloud**, and custom SMTP/IMAP domains (`pyoutbox account add/list/use/remove`, `--profile <name>`).
-- **Single-Mail From Any File or Flags (`send-file`, `quick-send`)**: Send or draft a single email from `.txt`, `.md`, `.html`, `.json`, `.eml`, or inline CLI flags (`--to`, `--cc`, `--bcc`, `--subject`, `--body`/`--html`/`--text`, `--attach`, `--inline`, `--draft`).
-- **One-Command CSV Sending & Drafts (`send-csv`, `drafts-csv`)**: Read `mail id`/`email`, `Subject`, `body`, `html_body`, `cc`, `bcc`, `attachment`, and `inline` columns from CSV/JSON and attach a shared file (`--resume path/to/resume.pdf` or `--attach`).
-- **Send ANY Server Drafts (`drafts list`, `drafts send`)**: List and send drafts directly from your Gmail/Outlook/Yahoo Drafts folder (even drafts created manually in webmail), and send CLI-tracked drafts via `pyoutbox send-drafts`.
-- **Fast & Reliable**: Persistent batch SMTP connections, attachment byte caching, `--fast` mode, live progress bar, SQLite tracking, suppression lists, and a failure-rate circuit breaker.
+## Installation
 
-## Setup
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-
-# Install global bash/PowerShell/CMD launchers into ~/.local/bin
-powershell -ExecutionPolicy Bypass -File .\scripts\install-global.ps1
+```bash
+pip install pyoutbox
 ```
 
-### Add Multiple Email Accounts (Recommended)
+Optional DNS/MX domain verification support:
 
-```powershell
-# Auto-detects Gmail, Outlook, Yahoo, Zoho, or iCloud SMTP/IMAP settings
+```bash
+pip install "pyoutbox[mx]"
+```
+
+## Key Features
+
+- **Multi-Provider Account Profiles**: Built-in presets and domain auto-detection for **Gmail**, **Outlook / Office 365**, **Yahoo**, **Zoho**, **iCloud**, and custom SMTP/IMAP domains.
+- **Tailored Bulk CSV & JSON Campaigns**: Read `email` / `mail id`, `Subject`, `body`, `html_body`, `cc`, `bcc`, `attachment`, and `inline` columns with automatic deduplication, validation, and shared attachments (`--resume`).
+- **Single-Email Sending From Any Format**: Send or save drafts from `.txt`, `.md`, `.html`, `.json`, `.eml`, or inline CLI flags (`--to`, `--cc`, `--bcc`, `--subject`, `--body`).
+- **Server Drafts Workflow (IMAP)**: Create Gmail/IMAP drafts (`drafts-csv`), list **any** existing drafts in your mailbox (`drafts list`), and send them from the terminal (`drafts send`, `send-drafts`).
+- **Fast & Reliable**: Persistent batch SMTP connections, cached attachment reads, `--fast` mode, live progress bar, SQLite delivery tracking, suppression lists, and a failure-rate circuit breaker.
+
+## Quick Start
+
+### 1. Configure an Email Account
+
+Save one or more named profiles (passwords are prompted securely and stored locally in `~/.pyoutbox/accounts.json`):
+
+```bash
 pyoutbox account add personal --email you@gmail.com --from-name "Your Name" --default
-pyoutbox account add work --email you@outlook.com --provider outlook --from-name "Your Name"
+pyoutbox account add work --email you@outlook.com --from-name "Your Name"
 pyoutbox account list
 pyoutbox account use work
 ```
 
-Or use a `.env` file (`pyoutbox init --write-env`, or `pyoutbox account import-env personal` to import an existing `.env`).
+Or initialize a local `.env` file:
 
-## Common Workflows
+```bash
+pyoutbox init --write-env
+```
 
-### 1. Job Applications / Tailored CSV + Same Resume
-```powershell
-pyoutbox drafts-csv examples/job_applications.csv --resume path/to/resume.pdf
+### 2. Send or Draft Tailored Emails From CSV
+
+Given a CSV with `mail id`, `Subject`, and `body` columns (plus optional `cc`, `bcc`, `html_body`, `attachment`):
+
+```bash
+# Preview and validate without sending
+pyoutbox send-csv applications.csv --resume resume.pdf --dry-run
+
+# Create IMAP/Gmail drafts with your resume attached
+pyoutbox drafts-csv applications.csv --resume resume.pdf
+
+# Send the saved drafts later from the terminal (and clean up server drafts)
 pyoutbox send-drafts --fast
 
-# Or send directly without creating drafts first:
-pyoutbox send-csv examples/job_applications.csv --resume path/to/resume.pdf --fast
+# Or send directly in batches
+pyoutbox send-csv applications.csv --resume resume.pdf --fast
 ```
 
-### 2. Send a Single Email From `.txt`, `.md`, `.html`, `.json`, `.eml`, or CLI Flags
-```powershell
-# From a single .txt / .md / .json / .eml file (see examples/single_email.txt):
-pyoutbox send-file examples/single_email.txt
-pyoutbox send-file examples/single_email.txt --draft
+### 3. Send a Single Email (`.txt`, `.md`, `.html`, `.json`, `.eml`, or CLI Flags)
 
-# Or pass a plain body-only .txt/.md/.html file with --to and --subject:
-pyoutbox quick-send --file body.txt --to hr@company.com --subject "Hello" --attach resume.pdf
+```bash
+# Send directly from a formatted .txt, .md, .json, or .eml file
+pyoutbox send-file message.txt
+pyoutbox send-file message.md --draft
 
-# Or inline flags without any file:
-pyoutbox quick-send --to hr@company.com --cc lead@company.com `
-  --subject "Hello" --body "Please see attached." --attach resume.pdf
+# Send with inline CLI flags
+pyoutbox quick-send --to hr@company.com --cc lead@company.com --subject "Application" --body "Please find my resume attached." --attach resume.pdf
 ```
 
-### 3. List & Send ANY Drafts in Your Mailbox (Even Created in Webmail)
-```powershell
+Example `message.txt`:
+
+```text
+To: hr@company.com
+Cc: team@company.com
+Subject: Application for Python Engineer
+Resume: resume.pdf
+
+Hi Hiring Team,
+
+Please find my resume attached for your review.
+```
+
+### 4. List & Send Existing Mailbox Drafts
+
+Works with any drafts in your mail server's Drafts folder (including drafts written in Gmail or Outlook webmail):
+
+```bash
 pyoutbox drafts list
 pyoutbox drafts send --uid 101 --uid 102
 pyoutbox drafts send --all --fast
 ```
 
-### 4. Shared Jinja2 Templates + Opt-In Newsletter List
-```powershell
-pyoutbox import-list examples/recipients.csv `
-  --campaign launch-2026-12 `
-  --subject "Monthly Update for {{ name or 'Subscriber' }}" `
-  --html examples/campaign.html --text examples/campaign.txt
+### 5. Reusable Jinja2 Campaigns & Suppression Lists
 
-pyoutbox preview --campaign launch-2026-12
-pyoutbox send --campaign launch-2026-12 --batch-size 50 --batch-delay 1
+```bash
+pyoutbox import-list subscribers.csv --campaign dec-update --subject "Update for {{ name or 'Subscriber' }}" --html template.html --text template.txt
+pyoutbox preview --campaign dec-update
+pyoutbox send --campaign dec-update --batch-size 50 --batch-delay 1
+pyoutbox status --campaign dec-update
 pyoutbox suppress add bounced@example.com --reason bounced
 ```
 
-## Running Tests
+## Using as a Python Module
 
-```powershell
-pytest
-```
+Run the CLI via Python:
 
-## Using as a Python Module (`python -m pyoutbox` or `import pyoutbox`)
-
-Run the CLI as a Python module:
-
-```powershell
+```bash
 python -m pyoutbox --help
-python -m pyoutbox send-file examples/single_email.txt --dry-run
 ```
 
-Or import PyOutbox directly in your own Python scripts:
+Or import PyOutbox in your own scripts:
 
 ```python
 from pyoutbox import load_config, send_quick_email
@@ -104,4 +124,25 @@ send_quick_email(
     body="Please find my resume attached.",
     attachments=["resume.pdf"],
 )
+```
+
+## Supported Provider Presets
+
+| Provider | SMTP Host | Port / Security | IMAP Host |
+| --- | --- | --- | --- |
+| `gmail` | `smtp.gmail.com` | `587` (`starttls`) | `imap.gmail.com` |
+| `outlook` | `smtp.office365.com` | `587` (`starttls`) | `outlook.office365.com` |
+| `yahoo` | `smtp.mail.yahoo.com` | `465` (`ssl`) | `imap.mail.yahoo.com` |
+| `zoho` | `smtp.zoho.com` | `587` (`starttls`) | `imap.zoho.com` |
+| `icloud` | `smtp.mail.me.com` | `587` (`starttls`) | `imap.mail.me.com` |
+| `custom` | User-defined | User-defined | User-defined |
+
+## Development & Testing
+
+```bash
+git clone https://github.com/pattanayakpratik/pyoutbox.git
+cd pyoutbox
+python -m venv .venv
+pip install -e ".[dev]"
+pytest
 ```

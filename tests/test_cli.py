@@ -551,7 +551,7 @@ def test_python_module_entrypoint_and_public_api() -> None:
 
     import pyoutbox
 
-    assert pyoutbox.__version__ == "0.1.0"
+    assert pyoutbox.__version__
     assert callable(pyoutbox.send_quick_email)
     assert callable(pyoutbox.run_campaign_send)
     assert callable(pyoutbox.load_recipients)
@@ -563,4 +563,4 @@ def test_python_module_entrypoint_and_public_api() -> None:
         check=False,
     )
     assert proc.returncode == 0
-    assert "pyoutbox 0.1.0" in proc.stdout
+    assert f"pyoutbox {pyoutbox.__version__}" in proc.stdout
