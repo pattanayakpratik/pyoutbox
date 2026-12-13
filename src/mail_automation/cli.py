@@ -56,8 +56,8 @@ from mail_automation.templates import (
 )
 
 app = typer.Typer(
-    name="mailauto",
-    help="Responsible opt-in bulk email sender CLI over standard SMTP.",
+    name="mailsender",
+    help="Mail Sender — CLI for tailored CSV emails, multi-provider accounts, quick-send, and drafts.",
     no_args_is_help=True,
 )
 suppress_app = typer.Typer(
@@ -158,7 +158,7 @@ def _print_send_summary(summary: SendSummary, max_failure_rate: float) -> None:
     if summary.paused_by_circuit_breaker:
         err_console.print(
             "[yellow]Campaign paused automatically because the failure rate exceeded "
-            f"{max_failure_rate:.0%}. Inspect failures with 'mailauto status --campaign {summary.campaign_id}'.[/yellow]"
+            f"{max_failure_rate:.0%}. Inspect failures with 'mailsender status --campaign {summary.campaign_id}'.[/yellow]"
         )
         raise typer.Exit(code=2)
 
@@ -193,7 +193,7 @@ def _run_with_progress(
 
 def _version_callback(value: bool) -> None:
     if value:
-        console.print(f"mailauto {__version__}")
+        console.print(f"mailsender {__version__}")
         raise typer.Exit()
 
 
@@ -1418,12 +1418,12 @@ def account_list() -> None:
                         f"[cyan]Active .env account:[/cyan] {cfg.sender.from_email} "
                         f"({cfg.smtp.host}:{cfg.smtp.port}) from {fallback_env}\n"
                         "[yellow]No named profiles in accounts.json yet. "
-                        "Run 'mailauto account import-env personal' to save it, or 'mailauto account add' for another account.[/yellow]"
+                        "Run 'mailsender account import-env personal' to save it, or 'mailsender account add' for another account.[/yellow]"
                     )
                     return
             except ConfigError:
                 pass
-        console.print("[yellow]No saved account profiles. Add one with 'mailauto account add'.[/yellow]")
+        console.print("[yellow]No saved account profiles. Add one with 'mailsender account add'.[/yellow]")
         return
 
     table = Table(title="Saved Email Accounts")
@@ -1501,7 +1501,7 @@ def drafts_list(
 @drafts_app.command("send")
 def drafts_send(
     uid: Optional[list[str]] = typer.Option(
-        None, "--uid", "-u", help="Specific draft UID(s) from 'mailauto drafts list' (repeatable)."
+        None, "--uid", "-u", help="Specific draft UID(s) from 'mailsender drafts list' (repeatable)."
     ),
     all_drafts: bool = typer.Option(
         False, "--all", help="Send ALL drafts currently in your server Drafts folder."
@@ -1519,7 +1519,7 @@ def drafts_send(
     """Send ANY existing draft(s) from your mail server's Drafts folder via SMTP."""
     if not uid and not all_drafts:
         err_console.print(
-            "[red]Specify at least one --uid from 'mailauto drafts list', or pass --all.[/red]"
+            "[red]Specify at least one --uid from 'mailsender drafts list', or pass --all.[/red]"
         )
         raise typer.Exit(code=1)
 

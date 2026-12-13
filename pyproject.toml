@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mail-automation"
+name = "mail-sender"
 version = "0.1.0"
-description = "Responsible opt-in bulk email sender CLI over standard SMTP with SQLite tracking"
+description = "Mail Sender — CLI for tailored CSV emails, multi-provider accounts, quick-send, and server drafts"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -22,6 +22,7 @@ dev = [
 ]
 
 [project.scripts]
+mailsender = "mail_automation.cli:app"
 mailauto = "mail_automation.cli:app"
 
 [tool.setuptools.packages.find]

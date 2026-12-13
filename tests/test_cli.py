@@ -14,7 +14,7 @@ runner = CliRunner()
 def test_cli_version_flag() -> None:
     res = runner.invoke(app, ["--version"])
     assert res.exit_code == 0
-    assert "mailauto " in res.stdout
+    assert "mailsender " in res.stdout
 
 
 def test_cli_workflow_init_import_preview_dry_run_and_suppress(tmp_path: Path) -> None:
