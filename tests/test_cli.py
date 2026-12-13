@@ -564,3 +564,129 @@ def test_python_module_entrypoint_and_public_api() -> None:
     )
     assert proc.returncode == 0
     assert f"pyoutbox {pyoutbox.__version__}" in proc.stdout
+
+
+def test_cli_inbox_commands(tmp_path: Path, monkeypatch) -> None:
+    from email.message import EmailMessage
+    from pyoutbox.imap_client import FullMailMessage, MailAttachment, MailFolder, MailSummary
+
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "\n".join(
+            [
+                "PYOUTBOX_SMTP_HOST=smtp.example.com",
+                "PYOUTBOX_SMTP_PORT=587",
+                "PYOUTBOX_SMTP_SECURITY=starttls",
+                "PYOUTBOX_SMTP_USERNAME=me@example.com",
+                "PYOUTBOX_SMTP_PASSWORD=app-pass-placeholder",
+                "PYOUTBOX_FROM_NAME=Tester",
+                "PYOUTBOX_FROM_EMAIL=me@example.com",
+                "PYOUTBOX_IMAP_HOST=imap.example.com",
+                "PYOUTBOX_IMAP_PORT=993",
+                "PYOUTBOX_IMAP_USERNAME=me@example.com",
+                "PYOUTBOX_IMAP_PASSWORD=app-pass-placeholder",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    sample_msg = FullMailMessage(
+        uid="91",
+        message_id="<msg-91@example.com>",
+        references="",
+        from_addr="partner@example.com",
+        to="me@example.com",
+        cc="",
+        reply_to="",
+        subject="Meeting Notes",
+        date="Sat, 12 Dec 2026 12:00:00 +0000",
+        text_body="Attached are the notes.",
+        html_body=None,
+        attachments=(MailAttachment("notes.txt", "text/plain", 5, b"hello"),),
+        is_read=False,
+    )
+
+    class FakeInboxTransport:
+        def __init__(self, config) -> None:
+            self.config = config
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def list_folders(self):
+            return [MailFolder("INBOX", ("\\HasNoChildren",)), MailFolder("Archive", ())]
+
+        def list_messages(self, **kwargs):
+            return [
+                MailSummary(
+                    uid="91",
+                    message_id="<msg-91@example.com>",
+                    from_addr="partner@example.com",
+                    to="me@example.com",
+                    cc="",
+                    subject="Meeting Notes",
+                    date="Sat, 12 Dec 2026 12:00:00 +0000",
+                    is_read=False,
+                )
+            ]
+
+        def read_message(self, uid: str, *, folder: str = "INBOX", mark_read: bool = False):
+            return sample_msg
+
+        def save_attachments(self, message: FullMailMessage, dest_dir: Path):
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            out = dest_dir / "notes.txt"
+            out.write_bytes(b"hello")
+            return [out]
+
+        def set_read_status(self, uid: str, *, seen: bool, folder: str = "INBOX") -> bool:
+            return True
+
+    monkeypatch.setattr("pyoutbox.cli.ImapDraftTransport", FakeInboxTransport)
+
+    res_folders = runner.invoke(app, ["inbox", "folders", "--env-file", str(env_path)])
+    assert res_folders.exit_code == 0, res_folders.output
+    assert "INBOX" in res_folders.output
+    assert "Archive" in res_folders.output
+
+    res_list = runner.invoke(app, ["inbox", "list", "--unread", "--env-file", str(env_path)])
+    assert res_list.exit_code == 0, res_list.output
+    assert "91" in res_list.output
+    assert "Meeting Notes" in res_list.output
+
+    att_out = tmp_path / "dl"
+    res_read = runner.invoke(
+        app,
+        ["inbox", "read", "91", "--save-attachments", str(att_out), "--env-file", str(env_path)],
+    )
+    assert res_read.exit_code == 0, res_read.output
+    assert "Attached are the notes." in res_read.output
+    assert (att_out / "notes.txt").read_bytes() == b"hello"
+
+    res_mark = runner.invoke(app, ["inbox", "mark", "91", "--unread", "--env-file", str(env_path)])
+    assert res_mark.exit_code == 0, res_mark.output
+    assert "Marked UID 91 as unread." in res_mark.output
+
+    fake_reply = EmailMessage()
+    fake_reply["To"] = "partner@example.com"
+    fake_reply["Subject"] = "Re: Meeting Notes"
+    fake_reply["In-Reply-To"] = "<msg-91@example.com>"
+    monkeypatch.setattr("pyoutbox.cli.reply_to_message", lambda **kwargs: fake_reply)
+
+    res_dry = runner.invoke(
+        app,
+        ["inbox", "reply", "91", "--body", "Thanks!", "--dry-run", "--env-file", str(env_path)],
+    )
+    assert res_dry.exit_code == 0, res_dry.output
+    assert "Reply Dry Run" in res_dry.output
+    assert "Re: Meeting Notes" in res_dry.output
+
+    res_send = runner.invoke(
+        app,
+        ["inbox", "reply", "91", "--body", "Thanks!", "--yes", "--env-file", str(env_path)],
+    )
+    assert res_send.exit_code == 0, res_send.output
+    assert "Sent reply to partner@example.com" in res_send.output

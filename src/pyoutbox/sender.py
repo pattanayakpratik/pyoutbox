@@ -6,6 +6,7 @@ import email
 import email.policy
 import time
 from email.message import EmailMessage
+from email.utils import getaddresses, parseaddr
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -529,3 +530,91 @@ def run_campaign_send(
         dry_run=dry_run,
         draft_mode=draft_mode,
     )
+
+
+def reply_to_message(
+    *,
+    config: AppConfig,
+    uid: str,
+    body: str,
+    folder: str = "INBOX",
+    reply_all: bool = False,
+    include_quote: bool = True,
+    attachments: Sequence[Path | str] = (),
+    draft_mode: bool = False,
+    dry_run: bool = False,
+    transport_factory: TransportFactory = SmtpTransport,
+    draft_transport_factory: DraftTransportFactory = ImapDraftTransport,
+) -> EmailMessage:
+    """Reply (or save a reply draft) to an existing IMAP message with proper threading headers."""
+    if not config.imap.host:
+        raise CampaignSendError("PYOUTBOX_IMAP_HOST (or PYOUTBOX_SMTP_HOST) must be configured.")
+    if not config.sender.from_email:
+        raise CampaignSendError("PYOUTBOX_FROM_EMAIL must be configured.")
+    if not dry_run and not draft_mode and not config.smtp.host:
+        raise CampaignSendError("PYOUTBOX_SMTP_HOST must be configured.")
+
+    with draft_transport_factory(config.imap) as imap_transport:
+        orig = imap_transport.read_message(uid, folder=folder, mark_read=False)  # type: ignore[attr-defined]
+
+    _, primary_addr = parseaddr(orig.reply_to or orig.from_addr)
+    if not primary_addr:
+        raise CampaignSendError(f"Original message UID {uid} has no valid sender address.")
+
+    cc_header: str | None = None
+    if reply_all:
+        self_email = config.sender.from_email.strip().lower()
+        seen = {primary_addr.strip().lower(), self_email}
+        cc_list: list[str] = []
+        for _, addr in getaddresses([orig.to, orig.cc]):
+            norm = addr.strip().lower()
+            if norm and norm not in seen:
+                seen.add(norm)
+                cc_list.append(norm)
+        if cc_list:
+            cc_header = ", ".join(cc_list)
+
+    orig_subj = orig.subject.strip() or "(no subject)"
+    reply_subj = orig_subj if orig_subj.lower().startswith("re:") else f"Re: {orig_subj}"
+
+    full_body = body.strip()
+    if include_quote and orig.text_body:
+        quoted = "\n".join(f"> {line}" for line in orig.text_body.splitlines())
+        header_line = f"On {orig.date}, {orig.from_addr} wrote:" if orig.date else f"{orig.from_addr} wrote:"
+        full_body = f"{full_body}\n\n{header_line}\n{quoted}"
+
+    recipient = Recipient(
+        email=primary_addr.strip().lower(),
+        subject=reply_subj,
+        body=full_body,
+        cc=cc_header,
+    )
+    rendered = render_campaign_message(
+        subject_template=reply_subj,
+        html_template=None,
+        text_template=None,
+        recipient=recipient,
+        sender=config.sender,
+        transactional=True,
+    )
+    mime_msg = build_mime_message(
+        sender=config.sender,
+        recipient=recipient,
+        rendered=rendered,
+        attachments=attachments,
+    )
+    if orig.message_id:
+        mime_msg["In-Reply-To"] = orig.message_id
+        refs = f"{orig.references} {orig.message_id}".strip() if orig.references else orig.message_id
+        mime_msg["References"] = refs
+
+    if dry_run:
+        return mime_msg
+
+    if draft_mode:
+        with draft_transport_factory(config.imap) as draft_transport:
+            draft_transport.send_message(mime_msg)
+    else:
+        with transport_factory(config.smtp) as smtp_transport:
+            smtp_transport.send_message(mime_msg)
+    return mime_msg

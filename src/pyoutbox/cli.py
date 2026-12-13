@@ -44,6 +44,7 @@ from pyoutbox.recipients import (
 )
 from pyoutbox.sender import (
     CampaignSendError,
+    reply_to_message,
     run_campaign_send,
     send_quick_email,
     send_server_drafts,
@@ -76,9 +77,15 @@ drafts_app = typer.Typer(
     help="List and send ANY drafts stored in your mail server's Drafts folder.",
     no_args_is_help=True,
 )
+inbox_app = typer.Typer(
+    name="inbox",
+    help="Read, search, download attachments, and reply to existing mailbox emails.",
+    no_args_is_help=True,
+)
 app.add_typer(suppress_app, name="suppress")
 app.add_typer(account_app, name="account")
 app.add_typer(drafts_app, name="drafts")
+app.add_typer(inbox_app, name="inbox")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -1676,3 +1683,232 @@ def drafts_send(
     console.print(f"[green]Sent {sent_count} server draft(s)[/green] (failed: {err_count})")
     for err in errors:
         err_console.print(f"[red]- {err}[/red]")
+
+
+@inbox_app.command("folders")
+def inbox_folders(
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """List all folders/labels available on the IMAP mail server."""
+    config = _load_app_config(env_file=env_file, profile=profile, require_imap=True)
+    try:
+        with ImapDraftTransport(config.imap) as transport:
+            folders = transport.list_folders()
+    except Exception as exc:
+        err_console.print(f"[red]Failed to list folders:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not folders:
+        console.print("[yellow]No folders returned by the mail server.[/yellow]")
+        return
+
+    table = Table(title=f"Mail Folders ({config.imap.username or config.imap.host})")
+    table.add_column("Folder", style="cyan")
+    table.add_column("Flags")
+    for folder in folders:
+        table.add_row(folder.name, " ".join(folder.flags))
+    console.print(table)
+
+
+@inbox_app.command("list")
+def inbox_list(
+    folder: str = typer.Option("INBOX", "--folder", "-f", help="IMAP folder name (default: INBOX)."),
+    limit: int = typer.Option(20, "--limit", "-n", help="Maximum recent messages to show."),
+    unread: bool = typer.Option(False, "--unread", "-u", help="Show only unread messages."),
+    from_filter: Optional[str] = typer.Option(None, "--from", help="Filter by sender address or name."),
+    subject: Optional[str] = typer.Option(None, "--subject", "-s", help="Filter by subject text."),
+    query: Optional[str] = typer.Option(None, "--query", "-q", help="Search text in message."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """List recent emails in INBOX or another IMAP folder (newest first)."""
+    config = _load_app_config(env_file=env_file, profile=profile, require_imap=True)
+    try:
+        with ImapDraftTransport(config.imap) as transport:
+            items = transport.list_messages(
+                folder=folder,
+                limit=limit,
+                unread_only=unread,
+                from_filter=from_filter,
+                subject_filter=subject,
+                query=query,
+            )
+    except Exception as exc:
+        err_console.print(f"[red]Failed to list messages:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not items:
+        console.print(f"[yellow]No matching messages in {folder}.[/yellow]")
+        return
+
+    table = Table(title=f"{folder} ({config.imap.username or config.imap.host})")
+    table.add_column("UID", style="cyan")
+    table.add_column("Status")
+    table.add_column("From")
+    table.add_column("Subject")
+    table.add_column("Date")
+    for item in items:
+        status_label = "[dim]Read[/dim]" if item.is_read else "[bold green]Unread[/bold green]"
+        table.add_row(
+            item.uid,
+            status_label,
+            item.from_addr or "(unknown)",
+            item.subject or "(no subject)",
+            item.date,
+        )
+    console.print(table)
+
+
+@inbox_app.command("read")
+def inbox_read(
+    uid: str = typer.Argument(..., help="Message UID from 'pyoutbox inbox list'."),
+    folder: str = typer.Option("INBOX", "--folder", "-f", help="IMAP folder name."),
+    mark_read: bool = typer.Option(
+        False, "--mark-read", help="Mark the message as read on the server."
+    ),
+    save_attachments: Optional[Path] = typer.Option(
+        None, "--save-attachments", "-o", help="Directory to save attachments into."
+    ),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Read a full email by UID and optionally save its attachments."""
+    config = _load_app_config(env_file=env_file, profile=profile, require_imap=True)
+    try:
+        with ImapDraftTransport(config.imap) as transport:
+            msg = transport.read_message(uid, folder=folder, mark_read=mark_read)
+            saved_paths = (
+                transport.save_attachments(msg, save_attachments)
+                if (save_attachments is not None and msg.attachments)
+                else []
+            )
+    except Exception as exc:
+        err_console.print(f"[red]Failed to read message UID {uid}:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    att_summary = (
+        ", ".join(f"{a.filename} ({a.size} B)" for a in msg.attachments)
+        if msg.attachments
+        else "None"
+    )
+    header_info = (
+        f"[bold]UID:[/bold] {msg.uid} ({'Read' if msg.is_read else 'Unread'})\n"
+        f"[bold]From:[/bold] {msg.from_addr}\n"
+        f"[bold]To:[/bold] {msg.to}\n"
+        f"[bold]Cc:[/bold] {msg.cc or 'None'}\n"
+        f"[bold]Date:[/bold] {msg.date}\n"
+        f"[bold]Subject:[/bold] {msg.subject or '(no subject)'}\n"
+        f"[bold]Attachments:[/bold] {att_summary}"
+    )
+    console.print(Panel(header_info, title=f"{folder} — Message {msg.uid}", border_style="cyan"))
+    console.print(Panel(msg.text_body or "(empty body)", title="Body"))
+
+    if saved_paths:
+        console.print(
+            "[green]Saved attachments:[/green] " + ", ".join(str(p) for p in saved_paths)
+        )
+
+
+@inbox_app.command("mark")
+def inbox_mark(
+    uid: str = typer.Argument(..., help="Message UID."),
+    folder: str = typer.Option("INBOX", "--folder", "-f", help="IMAP folder name."),
+    unread: bool = typer.Option(False, "--unread", help="Mark as unread instead of read."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Mark an email as read or unread."""
+    config = _load_app_config(env_file=env_file, profile=profile, require_imap=True)
+    try:
+        with ImapDraftTransport(config.imap) as transport:
+            ok = transport.set_read_status(uid, seen=not unread, folder=folder)
+    except Exception as exc:
+        err_console.print(f"[red]Failed to update message status:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if ok:
+        state = "unread" if unread else "read"
+        console.print(f"[green]Marked UID {uid} as {state}.[/green]")
+    else:
+        err_console.print(f"[red]Could not update UID {uid} in {folder}.[/red]")
+        raise typer.Exit(code=1)
+
+
+@inbox_app.command("reply")
+def inbox_reply(
+    uid: str = typer.Argument(..., help="Message UID to reply to."),
+    body: Optional[str] = typer.Option(None, "--body", "-b", help="Reply text (or '-' for stdin)."),
+    text: Optional[Path] = typer.Option(None, "--text", help="Read reply text from file."),
+    folder: str = typer.Option("INBOX", "--folder", "-f", help="IMAP folder name."),
+    reply_all: bool = typer.Option(False, "--all", help="Reply to all To/Cc recipients."),
+    no_quote: bool = typer.Option(False, "--no-quote", help="Omit quoted original message."),
+    attach: Optional[list[Path]] = typer.Option(
+        None, "--attach", "--resume", "-a", help="Attachment file path (repeatable)."
+    ),
+    draft: bool = typer.Option(False, "--draft", "--drafts", help="Save reply as draft instead of sending."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview reply without sending."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Send (or draft) a threaded reply to an email in INBOX or another folder."""
+    config = _load_app_config(
+        env_file=env_file,
+        profile=profile,
+        require_smtp=not dry_run and not draft,
+        require_imap=True,
+        require_sender=True,
+    )
+
+    reply_text = body
+    if reply_text == "-":
+        reply_text = sys.stdin.read()
+    elif text is not None:
+        reply_text = load_template_text(text, "text")
+    if not reply_text:
+        err_console.print("[red]Provide --body or --text for the reply.[/red]")
+        raise typer.Exit(code=1)
+
+    for att_path in attach or []:
+        if not att_path.is_file():
+            err_console.print(f"[red]Attachment file not found:[/red] {att_path}")
+            raise typer.Exit(code=1)
+
+    if not dry_run and not yes:
+        verb = "Save reply draft" if draft else "Send reply"
+        if not typer.confirm(f"{verb} to message UID {uid} in {folder}?"):
+            console.print("[yellow]Cancelled.[/yellow]")
+            raise typer.Exit(code=0)
+
+    try:
+        msg = reply_to_message(
+            config=config,
+            uid=uid,
+            body=reply_text,
+            folder=folder,
+            reply_all=reply_all,
+            include_quote=not no_quote,
+            attachments=attach or (),
+            draft_mode=draft,
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        err_console.print(f"[red]Reply failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if dry_run:
+        console.print(
+            Panel(
+                f"[bold]To:[/bold] {msg['To']}\n"
+                f"[bold]Cc:[/bold] {msg.get('Cc') or 'None'}\n"
+                f"[bold]Subject:[/bold] {msg['Subject']}\n"
+                f"[bold]In-Reply-To:[/bold] {msg.get('In-Reply-To') or 'None'}",
+                title="Reply Dry Run",
+                border_style="cyan",
+            )
+        )
+    elif draft:
+        console.print(f"[green]Saved reply draft to[/green] {msg['To']} ({msg['Subject']})")
+    else:
+        console.print(f"[green]Sent reply to[/green] {msg['To']} ({msg['Subject']})")

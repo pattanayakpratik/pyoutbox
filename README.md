@@ -83,7 +83,21 @@ Hi Hiring Team,
 Please find my resume attached for your review.
 ```
 
-### 4. List & Send Existing Mailbox Drafts
+### 4. Read & Reply to Existing Emails (`inbox`)
+
+Browse folders, search unread or recent messages, inspect bodies safely without marking read (`BODY.PEEK[]`), download attachments, and send threaded replies:
+
+```bash
+pyoutbox inbox folders
+pyoutbox inbox list --unread --limit 20
+pyoutbox inbox list --from partner@company.com --subject "Proposal"
+pyoutbox inbox read 104 --save-attachments ./downloads
+pyoutbox inbox mark 104 --unread
+pyoutbox inbox reply 104 --body "Received with thanks — let's schedule a call." --draft
+pyoutbox inbox reply 104 --body "Sounds good!" --all
+```
+
+### 5. List & Send Existing Mailbox Drafts
 
 Works with any drafts in your mail server's Drafts folder (including drafts written in Gmail or Outlook webmail):
 
@@ -93,7 +107,7 @@ pyoutbox drafts send --uid 101 --uid 102
 pyoutbox drafts send --all --fast
 ```
 
-### 5. Reusable Jinja2 Campaigns & Suppression Lists
+### 6. Reusable Jinja2 Campaigns & Suppression Lists
 
 ```bash
 pyoutbox import-list subscribers.csv --campaign dec-update --subject "Update for {{ name or 'Subscriber' }}" --html template.html --text template.txt

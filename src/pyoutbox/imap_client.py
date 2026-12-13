@@ -8,15 +8,19 @@ import imaplib
 import re
 import time
 from dataclasses import dataclass
-from email.message import EmailMessage
+from email.message import EmailMessage, Message
+from pathlib import Path
 from types import TracebackType
 from typing import Sequence
 
 from pyoutbox.models import ImapConfig
 from pyoutbox.smtp_client import SmtpDeliveryError
+from pyoutbox.templates import html_to_plain_text
 
 _LIST_LINE_RE = re.compile(r'^\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$')
 _UID_RE = re.compile(r"\bUID\s+(\d+)\b", re.IGNORECASE)
+_FLAGS_RE = re.compile(r"\bFLAGS\s*\(([^)]*)\)", re.IGNORECASE)
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,57 @@ class ServerDraftSummary:
     cc: str
     subject: str
     date: str
+
+
+@dataclass(frozen=True)
+class MailFolder:
+    """IMAP folder metadata returned by LIST."""
+
+    name: str
+    flags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MailSummary:
+    """Lightweight header summary for a message in any IMAP folder."""
+
+    uid: str
+    message_id: str
+    from_addr: str
+    to: str
+    cc: str
+    subject: str
+    date: str
+    is_read: bool
+
+
+@dataclass(frozen=True)
+class MailAttachment:
+    """Decoded attachment extracted from an IMAP email."""
+
+    filename: str
+    content_type: str
+    size: int
+    data: bytes
+
+
+@dataclass(frozen=True)
+class FullMailMessage:
+    """Full parsed email fetched from IMAP."""
+
+    uid: str
+    message_id: str
+    references: str
+    from_addr: str
+    to: str
+    cc: str
+    reply_to: str
+    subject: str
+    date: str
+    text_body: str
+    html_body: str | None
+    attachments: tuple[MailAttachment, ...]
+    is_read: bool
 
 
 def _unquote_mailbox(raw_name: str) -> str:
@@ -45,26 +100,98 @@ def _quote_mailbox(name: str) -> str:
     return f'"{escaped}"'
 
 
-def parse_drafts_mailbox(list_entries: list[bytes | str], *, host: str = "") -> str:
-    """Select the Drafts mailbox from IMAP LIST responses using RFC 6154 \\Drafts."""
-    parsed: list[tuple[set[str], str]] = []
+def _sanitize_filename(raw_name: str | None, fallback_index: int) -> str:
+    base = Path(raw_name or "").name.strip()
+    cleaned = _INVALID_FILENAME_RE.sub("_", base) if base else ""
+    if not cleaned or cleaned in (".", ".."):
+        return f"attachment_{fallback_index}.bin"
+    return cleaned
+
+
+def _extract_bodies_and_attachments(
+    msg: Message,
+) -> tuple[str, str | None, tuple[MailAttachment, ...]]:
+    text_parts: list[str] = []
+    html_parts: list[str] = []
+    attachments: list[MailAttachment] = []
+
+    parts = msg.walk() if msg.is_multipart() else [msg]
+    att_idx = 1
+    for part in parts:
+        if part.is_multipart():
+            continue
+        disposition = (part.get_content_disposition() or "").lower()
+        filename = part.get_filename()
+        ctype = part.get_content_type()
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            continue
+
+        if disposition == "attachment" or (filename and disposition != "inline"):
+            safe_name = _sanitize_filename(filename, att_idx)
+            att_idx += 1
+            attachments.append(
+                MailAttachment(
+                    filename=safe_name,
+                    content_type=ctype,
+                    size=len(payload),
+                    data=payload,
+                )
+            )
+            continue
+
+        charset = part.get_content_charset() or "utf-8"
+        decoded = payload.decode(charset, errors="replace")
+        if ctype == "text/plain":
+            text_parts.append(decoded)
+        elif ctype == "text/html":
+            html_parts.append(decoded)
+        elif filename:
+            safe_name = _sanitize_filename(filename, att_idx)
+            att_idx += 1
+            attachments.append(
+                MailAttachment(
+                    filename=safe_name,
+                    content_type=ctype,
+                    size=len(payload),
+                    data=payload,
+                )
+            )
+
+    html_body = "\n".join(html_parts).strip() or None
+    text_body = "\n".join(text_parts).strip()
+    if not text_body and html_body:
+        text_body = html_to_plain_text(html_body)
+    return text_body, html_body, tuple(attachments)
+
+
+def parse_list_folders(list_entries: Sequence[bytes | str | None]) -> list[MailFolder]:
+    """Parse IMAP LIST responses into MailFolder objects."""
+    folders: list[MailFolder] = []
     for raw in list_entries:
+        if raw is None:
+            continue
         line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
         match = _LIST_LINE_RE.match(line.strip())
         if not match:
             continue
-        flags = {flag.lower() for flag in match.group("flags").split()}
+        flags = tuple(flag for flag in match.group("flags").split() if flag)
         name = _unquote_mailbox(match.group("name"))
-        parsed.append((flags, name))
+        folders.append(MailFolder(name=name, flags=flags))
+    return folders
 
-    for flags, name in parsed:
-        if "\\drafts" in flags:
-            return name
 
-    for _, name in parsed:
-        lowered = name.lower()
+def parse_drafts_mailbox(list_entries: list[bytes | str], *, host: str = "") -> str:
+    """Select the Drafts mailbox from IMAP LIST responses using RFC 6154 \\Drafts."""
+    folders = parse_list_folders(list_entries)
+    for folder in folders:
+        if any(f.lower() == "\\drafts" for f in folder.flags):
+            return folder.name
+
+    for folder in folders:
+        lowered = folder.name.lower()
         if lowered == "drafts" or lowered.endswith("/drafts") or lowered.endswith(".drafts"):
-            return name
+            return folder.name
 
     return "[Gmail]/Drafts" if "gmail" in host.lower() else "Drafts"
 
@@ -325,3 +452,203 @@ class ImapDraftTransport:
             return 0
         self._client.expunge()
         return len(clean_uids)
+
+    def _select_folder(self, folder: str, *, readonly: bool = True) -> bool:
+        if self._client is None:
+            self.connect()
+        assert self._client is not None
+        typ, _ = self._client.select(_quote_mailbox(folder), readonly=readonly)
+        return typ == "OK"
+
+    def list_folders(self) -> list[MailFolder]:
+        """List all available IMAP folders/labels on the server."""
+        if self._client is None:
+            self.connect()
+        assert self._client is not None
+        typ, entries = self._client.list()
+        if typ != "OK" or not entries:
+            return []
+        return parse_list_folders(entries)
+
+    def list_messages(
+        self,
+        *,
+        folder: str = "INBOX",
+        limit: int = 20,
+        unread_only: bool = False,
+        from_filter: str | None = None,
+        subject_filter: str | None = None,
+        query: str | None = None,
+    ) -> list[MailSummary]:
+        """List messages in an IMAP folder (newest first) with optional filters."""
+        if not self._select_folder(folder, readonly=True):
+            raise SmtpDeliveryError(f"Mailbox folder not found or inaccessible: {folder!r}")
+        assert self._client is not None
+
+        criteria: list[str] = []
+        if unread_only:
+            criteria.append("UNSEEN")
+        post_filters: list[tuple[str, str]] = []
+
+        for field_name, val in (
+            ("FROM", from_filter),
+            ("SUBJECT", subject_filter),
+            ("TEXT", query),
+        ):
+            if not val:
+                continue
+            cleaned = val.replace('"', "").strip()
+            if cleaned.isascii():
+                criteria.extend([field_name, f'"{cleaned}"'])
+            else:
+                post_filters.append((field_name, cleaned.lower()))
+
+        search_args = criteria if criteria else ["ALL"]
+        typ, data = self._client.uid("search", None, *search_args)
+        if typ != "OK" or not data or not data[0]:
+            return []
+
+        uids = [u for u in data[0].decode("ascii", errors="ignore").split() if u]
+        if not uids:
+            return []
+
+        if not post_filters and limit > 0:
+            selected = uids[-limit:]
+        else:
+            selected = uids
+
+        typ, fetched = self._client.uid(
+            "fetch",
+            ",".join(selected),
+            "(FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM TO CC SUBJECT DATE)])",
+        )
+        if typ != "OK" or not fetched:
+            return []
+
+        summaries: list[MailSummary] = []
+        for item in fetched:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            meta = item[0].decode("ascii", errors="ignore")
+            uid_match = _UID_RE.search(meta)
+            if not uid_match:
+                continue
+            flags_match = _FLAGS_RE.search(meta)
+            flags_text = flags_match.group(1).lower() if flags_match else ""
+            is_read = "\\seen" in flags_text
+
+            hdr = email.message_from_bytes(item[1], policy=email.policy.default)
+            from_addr = str(hdr.get("From") or "").strip()
+            to_addr = str(hdr.get("To") or "").strip()
+            cc_addr = str(hdr.get("Cc") or "").strip()
+            subj = str(hdr.get("Subject") or "").strip()
+            date_str = str(hdr.get("Date") or "").strip()
+            msg_id = str(hdr.get("Message-ID") or "").strip()
+
+            if post_filters:
+                skip = False
+                for kind, needle in post_filters:
+                    if kind == "FROM" and needle not in from_addr.lower():
+                        skip = True
+                    elif kind == "SUBJECT" and needle not in subj.lower():
+                        skip = True
+                    elif kind == "TEXT" and needle not in f"{from_addr} {to_addr} {subj}".lower():
+                        skip = True
+                if skip:
+                    continue
+
+            summaries.append(
+                MailSummary(
+                    uid=uid_match.group(1),
+                    message_id=msg_id,
+                    from_addr=from_addr,
+                    to=to_addr,
+                    cc=cc_addr,
+                    subject=subj,
+                    date=date_str,
+                    is_read=is_read,
+                )
+            )
+
+        summaries.reverse()
+        return summaries[:limit] if (post_filters and limit > 0) else summaries
+
+    def read_message(
+        self, uid: str, *, folder: str = "INBOX", mark_read: bool = False
+    ) -> FullMailMessage:
+        """Fetch and parse a full email by UID using BODY.PEEK[] (safe by default)."""
+        if not self._select_folder(folder, readonly=not mark_read):
+            raise SmtpDeliveryError(f"Mailbox folder not found or inaccessible: {folder!r}")
+        assert self._client is not None
+
+        typ, fetched = self._client.uid(
+            "fetch", uid.strip(), "(FLAGS BODY.PEEK[])"
+        )
+        if typ != "OK" or not fetched:
+            raise SmtpDeliveryError(f"Message UID {uid} not found in {folder!r}.")
+
+        raw_bytes: bytes | None = None
+        meta = ""
+        for item in fetched:
+            if isinstance(item, tuple) and len(item) >= 2:
+                meta = item[0].decode("ascii", errors="ignore")
+                raw_bytes = item[1]
+                break
+        if raw_bytes is None:
+            raise SmtpDeliveryError(f"Message UID {uid} not found in {folder!r}.")
+
+        flags_match = _FLAGS_RE.search(meta)
+        is_read = "\\seen" in (flags_match.group(1).lower() if flags_match else "")
+        if mark_read and not is_read:
+            self._client.uid("store", uid.strip(), "+FLAGS", "(\\Seen)")
+            is_read = True
+
+        parsed = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+        text_body, html_body, attachments = _extract_bodies_and_attachments(parsed)
+        return FullMailMessage(
+            uid=uid.strip(),
+            message_id=str(parsed.get("Message-ID") or "").strip(),
+            references=str(parsed.get("References") or "").strip(),
+            from_addr=str(parsed.get("From") or "").strip(),
+            to=str(parsed.get("To") or "").strip(),
+            cc=str(parsed.get("Cc") or "").strip(),
+            reply_to=str(parsed.get("Reply-To") or "").strip(),
+            subject=str(parsed.get("Subject") or "").strip(),
+            date=str(parsed.get("Date") or "").strip(),
+            text_body=text_body,
+            html_body=html_body,
+            attachments=attachments,
+            is_read=is_read,
+        )
+
+    def set_read_status(
+        self, uid: str, *, seen: bool, folder: str = "INBOX"
+    ) -> bool:
+        """Mark a message read (seen=True) or unread (seen=False)."""
+        if not self._select_folder(folder, readonly=False):
+            return False
+        assert self._client is not None
+        op = "+FLAGS" if seen else "-FLAGS"
+        typ, _ = self._client.uid("store", uid.strip(), op, "(\\Seen)")
+        return typ == "OK"
+
+    @staticmethod
+    def save_attachments(message: FullMailMessage, dest_dir: Path) -> list[Path]:
+        """Save all attachments from a FullMailMessage safely into dest_dir."""
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        saved: list[Path] = []
+        for att in message.attachments:
+            target = dest_dir / att.filename
+            if target.exists():
+                stem = target.stem
+                suffix = target.suffix
+                counter = 1
+                while target.exists():
+                    target = dest_dir / f"{stem}_{counter}{suffix}"
+                    counter += 1
+            target.write_bytes(att.data)
+            saved.append(target)
+        return saved
+
+
+ImapClient = ImapDraftTransport

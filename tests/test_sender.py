@@ -414,3 +414,76 @@ def test_send_quick_email_and_server_drafts(tmp_path: Path) -> None:
     assert errs == []
     assert deleted_uids == ["55"]
     assert len(FakeTransport.sent_messages) == 1
+
+
+def test_reply_to_message_threading_reply_all_and_draft_mode(tmp_path: Path) -> None:
+    from pyoutbox.imap_client import FullMailMessage
+    from pyoutbox.sender import reply_to_message
+
+    FakeTransport.sent_messages = []
+    cfg = _config(tmp_path)
+    original = FullMailMessage(
+        uid="77",
+        message_id="<orig-77@example.com>",
+        references="<root-1@example.com>",
+        from_addr="Partner <partner@example.com>",
+        to="news@example.com, other@example.com",
+        cc="lead@example.com, PARTNER@example.com",
+        reply_to="",
+        subject="Partnership Proposal",
+        date="Sat, 12 Dec 2026 11:00:00 +0000",
+        text_body="Would Tuesday work for a call?",
+        html_body=None,
+        attachments=(),
+        is_read=False,
+    )
+
+    drafted_messages: list[EmailMessage] = []
+
+    class FakeReplyImap(FakeTransport):
+        def read_message(self, uid: str, *, folder: str = "INBOX", mark_read: bool = False):
+            assert uid == "77"
+            assert folder == "INBOX"
+            return original
+
+        def send_message(self, message: EmailMessage) -> None:
+            drafted_messages.append(message)
+
+    # Reply-all over SMTP: sets Re: subject, In-Reply-To/References, deduplicated Cc excluding self/primary.
+    sent_reply = reply_to_message(
+        config=cfg,
+        uid="77",
+        body="Tuesday at 3pm works great.",
+        reply_all=True,
+        include_quote=True,
+        draft_mode=False,
+        transport_factory=lambda s: FakeTransport(s),
+        draft_transport_factory=lambda i: FakeReplyImap(cfg.smtp),
+    )
+    assert sent_reply["To"] == "partner@example.com"
+    cc_addrs = [addr.strip().lower() for addr in (sent_reply.get("Cc") or "").split(",") if addr.strip()]
+    assert "other@example.com" in cc_addrs
+    assert "lead@example.com" in cc_addrs
+    assert "news@example.com" not in cc_addrs
+    assert "partner@example.com" not in cc_addrs
+    assert sent_reply["Subject"] == "Re: Partnership Proposal"
+    assert sent_reply["In-Reply-To"] == "<orig-77@example.com>"
+    assert sent_reply["References"] == "<root-1@example.com> <orig-77@example.com>"
+    body_text = sent_reply.get_body(preferencelist=("plain",)).get_content()
+    assert "Tuesday at 3pm works great." in body_text
+    assert "> Would Tuesday work for a call?" in body_text
+    assert len(FakeTransport.sent_messages) == 1
+
+    # Draft mode saves via IMAP instead of sending over SMTP.
+    draft_reply = reply_to_message(
+        config=cfg,
+        uid="77",
+        body="Following up in draft.",
+        include_quote=False,
+        draft_mode=True,
+        transport_factory=lambda s: FakeTransport(s),
+        draft_transport_factory=lambda i: FakeReplyImap(cfg.smtp),
+    )
+    assert draft_reply["Subject"] == "Re: Partnership Proposal"
+    assert len(drafted_messages) == 1
+    assert len(FakeTransport.sent_messages) == 1

@@ -11,7 +11,15 @@ from pyoutbox.accounts import (
 )
 from pyoutbox.config import ConfigError, load_config
 from pyoutbox.db import MailDatabase
-from pyoutbox.imap_client import ImapDraftTransport, ServerDraftSummary
+from pyoutbox.imap_client import (
+    FullMailMessage,
+    ImapClient,
+    ImapDraftTransport,
+    MailAttachment,
+    MailFolder,
+    MailSummary,
+    ServerDraftSummary,
+)
 from pyoutbox.models import (
     AppConfig,
     Campaign,
@@ -26,6 +34,7 @@ from pyoutbox.models import (
 from pyoutbox.recipients import export_recipients, load_recipients
 from pyoutbox.sender import (
     CampaignSendError,
+    reply_to_message,
     run_campaign_send,
     send_quick_email,
     send_server_drafts,
@@ -44,10 +53,15 @@ __all__ = [
     "CampaignSendError",
     "ConfigError",
     "DeliveryRecord",
+    "FullMailMessage",
+    "ImapClient",
     "ImapConfig",
     "ImapDraftTransport",
     "ImportReport",
+    "MailAttachment",
     "MailDatabase",
+    "MailFolder",
+    "MailSummary",
     "ParsedSingleMail",
     "Recipient",
     "SendSummary",
@@ -66,6 +80,7 @@ __all__ = [
     "load_recipients",
     "load_single_mail_file",
     "remove_account",
+    "reply_to_message",
     "run_campaign_send",
     "send_quick_email",
     "send_server_drafts",
