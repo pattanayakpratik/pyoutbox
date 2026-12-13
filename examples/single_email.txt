@@ -1,0 +1,11 @@
+To: hr@company.com
+Cc: team@company.com
+Subject: Application for Python Engineer – Pratik Pattanayak
+Resume: examples/sample_attachment.txt
+
+Hi Hiring Team,
+
+I am writing to apply for the Python Engineer role. Please find my resume attached.
+
+Best regards,
+Pratik Pattanayak

@@ -49,6 +49,7 @@ from mail_automation.sender import (
     send_server_drafts,
     send_test_email,
 )
+from mail_automation.single_mail import SingleMailParseError, load_single_mail_file
 from mail_automation.templates import (
     CampaignTemplateError,
     load_template_text,
@@ -56,8 +57,8 @@ from mail_automation.templates import (
 )
 
 app = typer.Typer(
-    name="mailsender",
-    help="Mail Sender — CLI for tailored CSV emails, multi-provider accounts, quick-send, and drafts.",
+    name="pyoutbox",
+    help="PyOutbox — CLI for single & bulk emails, multi-provider accounts, and server drafts.",
     no_args_is_help=True,
 )
 suppress_app = typer.Typer(
@@ -158,7 +159,7 @@ def _print_send_summary(summary: SendSummary, max_failure_rate: float) -> None:
     if summary.paused_by_circuit_breaker:
         err_console.print(
             "[yellow]Campaign paused automatically because the failure rate exceeded "
-            f"{max_failure_rate:.0%}. Inspect failures with 'mailsender status --campaign {summary.campaign_id}'.[/yellow]"
+            f"{max_failure_rate:.0%}. Inspect failures with 'pyoutbox status --campaign {summary.campaign_id}'.[/yellow]"
         )
         raise typer.Exit(code=2)
 
@@ -193,7 +194,7 @@ def _run_with_progress(
 
 def _version_callback(value: bool) -> None:
     if value:
-        console.print(f"mailsender {__version__}")
+        console.print(f"pyoutbox {__version__}")
         raise typer.Exit()
 
 
@@ -1191,10 +1192,160 @@ def suppress_import_file(
     console.print(f"[green]Imported {count} suppression records.[/green]")
 
 
+def _execute_single_mail(
+    *,
+    file: Optional[Path],
+    to: Optional[list[str]],
+    subject: Optional[str],
+    body: Optional[str],
+    text: Optional[Path],
+    html: Optional[Path],
+    cc: Optional[list[str]],
+    bcc: Optional[list[str]],
+    attach: Optional[list[Path]],
+    inline: Optional[list[Path]],
+    draft: bool,
+    dry_run: bool,
+    yes: bool,
+    profile: Optional[str],
+    db_path: Optional[Path],
+    env_file: Optional[Path],
+) -> None:
+    config = _load_app_config(
+        env_file=env_file,
+        db_path=db_path,
+        profile=profile,
+        require_smtp=not dry_run and not draft,
+        require_imap=not dry_run and draft,
+        require_sender=True,
+    )
+
+    parsed_file = None
+    if file is not None:
+        try:
+            parsed_file = load_single_mail_file(file)
+        except SingleMailParseError as exc:
+            err_console.print(f"[red]Failed to parse email file:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    if to:
+        to_parsed = parse_recipient_emails(",".join(to))
+        if not to_parsed:
+            err_console.print("[red]Invalid --to email address(es).[/red]")
+            raise typer.Exit(code=1)
+        to_header = ", ".join(to_parsed)
+    elif parsed_file and parsed_file.to:
+        to_header = parsed_file.to
+    else:
+        err_console.print("[red]Recipient address is required (pass --to or include 'To:' in the file).[/red]")
+        raise typer.Exit(code=1)
+
+    cc_header: str | None = parsed_file.cc if parsed_file else None
+    if cc:
+        cc_parsed = parse_recipient_emails(",".join(cc))
+        if not cc_parsed:
+            err_console.print("[red]Invalid --cc email address(es).[/red]")
+            raise typer.Exit(code=1)
+        cc_header = ", ".join(cc_parsed)
+
+    bcc_header: str | None = parsed_file.bcc if parsed_file else None
+    if bcc:
+        bcc_parsed = parse_recipient_emails(",".join(bcc))
+        if not bcc_parsed:
+            err_console.print("[red]Invalid --bcc email address(es).[/red]")
+            raise typer.Exit(code=1)
+        bcc_header = ", ".join(bcc_parsed)
+
+    resolved_subject = subject or (parsed_file.subject if parsed_file else None)
+    if not resolved_subject:
+        err_console.print("[red]Subject is required (pass --subject or include 'Subject:' in the file).[/red]")
+        raise typer.Exit(code=1)
+
+    text_content = body
+    if text_content == "-":
+        text_content = sys.stdin.read()
+    elif text is not None:
+        text_content = load_template_text(text, "text")
+    elif text_content is None and parsed_file is not None:
+        text_content = parsed_file.body
+
+    html_content = (
+        load_template_text(html, "HTML")
+        if html is not None
+        else (parsed_file.html_body if parsed_file else None)
+    )
+
+    pre_built_msg = parsed_file.raw_eml_message if parsed_file else None
+    if pre_built_msg is None and not text_content and not html_content:
+        err_console.print("[red]Provide --body, --text, --html, or a non-empty --file.[/red]")
+        raise typer.Exit(code=1)
+
+    merged_attachments = list(
+        dict.fromkeys([*(parsed_file.attachments if parsed_file else ()), *(str(p) for p in (attach or []))])
+    )
+    merged_inline = list(
+        dict.fromkeys([*(parsed_file.inline_images if parsed_file else ()), *(str(p) for p in (inline or []))])
+    )
+
+    for att_str in (*merged_attachments, *merged_inline):
+        if not Path(att_str).is_file():
+            err_console.print(f"[red]File not found:[/red] {att_str}")
+            raise typer.Exit(code=1)
+
+    if not dry_run and not yes:
+        verb = "Save draft" if draft else "Send email"
+        confirmed = typer.confirm(
+            f"{verb} from {config.sender.from_email} to {to_header} ({resolved_subject})?"
+        )
+        if not confirmed:
+            console.print("[yellow]Cancelled.[/yellow]")
+            raise typer.Exit(code=0)
+
+    try:
+        msg = send_quick_email(
+            config=config,
+            to_email=to_header,
+            subject=resolved_subject,
+            body=text_content,
+            html_body=html_content,
+            cc=cc_header,
+            bcc=bcc_header,
+            attachments=merged_attachments,
+            inline_images=merged_inline,
+            pre_built_message=pre_built_msg,
+            draft_mode=draft,
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        err_console.print(f"[red]Send failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if dry_run:
+        console.print(
+            Panel(
+                f"[bold]From:[/bold] {msg['From']}\n"
+                f"[bold]To:[/bold] {msg['To']}\n"
+                f"[bold]Cc:[/bold] {msg.get('Cc') or 'None'}\n"
+                f"[bold]Bcc:[/bold] {msg.get('Bcc') or 'None'}\n"
+                f"[bold]Subject:[/bold] {msg['Subject']}\n"
+                f"[bold]Attachments:[/bold] {len(list(msg.iter_attachments()))}",
+                title="Single-Mail Dry Run",
+                border_style="cyan",
+            )
+        )
+    elif draft:
+        console.print(f"[green]Saved draft for[/green] {to_header}")
+    else:
+        console.print(f"[green]Sent email to[/green] {to_header}")
+
+
 @app.command("quick-send")
 def quick_send(
-    to: list[str] = typer.Option(..., "--to", "-t", help="Recipient email(s) (repeatable or comma-separated)."),
-    subject: str = typer.Option(..., "--subject", "-s", help="Email subject."),
+    to: Optional[list[str]] = typer.Option(None, "--to", "-t", help="Recipient email(s) (repeatable or comma-separated)."),
+    subject: Optional[str] = typer.Option(None, "--subject", "-s", help="Email subject."),
+    file: Optional[Path] = typer.Option(
+        None, "--file", "-f", help="Single-mail file (.txt, .md, .html, .json, or .eml)."
+    ),
     body: Optional[str] = typer.Option(
         None, "--body", "-b", help="Plain-text body (or '-' to read from stdin)."
     ),
@@ -1215,98 +1366,66 @@ def quick_send(
     db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
 ) -> None:
-    """Send (or save as draft) an ad-hoc email directly from the CLI without a CSV."""
-    config = _load_app_config(
-        env_file=env_file,
-        db_path=db_path,
+    """Send (or save as draft) a single email from CLI flags or a .txt/.md/.html/.json/.eml file."""
+    _execute_single_mail(
+        file=file,
+        to=to,
+        subject=subject,
+        body=body,
+        text=text,
+        html=html,
+        cc=cc,
+        bcc=bcc,
+        attach=attach,
+        inline=inline,
+        draft=draft,
+        dry_run=dry_run,
+        yes=yes,
         profile=profile,
-        require_smtp=not dry_run and not draft,
-        require_imap=not dry_run and draft,
-        require_sender=True,
+        db_path=db_path,
+        env_file=env_file,
     )
 
-    to_parsed = parse_recipient_emails(",".join(to))
-    if not to_parsed:
-        err_console.print("[red]Invalid --to email address(es).[/red]")
-        raise typer.Exit(code=1)
-    to_header = ", ".join(to_parsed)
 
-    cc_header: str | None = None
-    if cc:
-        cc_parsed = parse_recipient_emails(",".join(cc))
-        if not cc_parsed:
-            err_console.print("[red]Invalid --cc email address(es).[/red]")
-            raise typer.Exit(code=1)
-        cc_header = ", ".join(cc_parsed)
-
-    bcc_header: str | None = None
-    if bcc:
-        bcc_parsed = parse_recipient_emails(",".join(bcc))
-        if not bcc_parsed:
-            err_console.print("[red]Invalid --bcc email address(es).[/red]")
-            raise typer.Exit(code=1)
-        bcc_header = ", ".join(bcc_parsed)
-
-    text_content = body
-    if text_content == "-":
-        text_content = sys.stdin.read()
-    elif text is not None:
-        text_content = load_template_text(text, "text")
-    html_content = load_template_text(html, "HTML") if html is not None else None
-
-    if not text_content and not html_content:
-        err_console.print("[red]Provide --body, --text, or --html.[/red]")
-        raise typer.Exit(code=1)
-
-    for att_path in (*(attach or []), *(inline or [])):
-        if not att_path.is_file():
-            err_console.print(f"[red]File not found:[/red] {att_path}")
-            raise typer.Exit(code=1)
-
-    if not dry_run and not yes:
-        verb = "Save draft" if draft else "Send email"
-        confirmed = typer.confirm(
-            f"{verb} from {config.sender.from_email} to {to_header} ({subject})?"
-        )
-        if not confirmed:
-            console.print("[yellow]Cancelled.[/yellow]")
-            raise typer.Exit(code=0)
-
-    try:
-        msg = send_quick_email(
-            config=config,
-            to_email=to_header,
-            subject=subject,
-            body=text_content,
-            html_body=html_content,
-            cc=cc_header,
-            bcc=bcc_header,
-            attachments=attach or (),
-            inline_images=inline or (),
-            draft_mode=draft,
-            dry_run=dry_run,
-        )
-    except Exception as exc:
-        err_console.print(f"[red]Quick send failed:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
-
-    if dry_run:
-        console.print(
-            Panel(
-                f"[bold]From:[/bold] {msg['From']}\n"
-                f"[bold]To:[/bold] {msg['To']}\n"
-                f"[bold]Cc:[/bold] {msg.get('Cc') or 'None'}\n"
-                f"[bold]Bcc:[/bold] {msg.get('Bcc') or 'None'}\n"
-                f"[bold]Subject:[/bold] {msg['Subject']}\n"
-                f"[bold]Attachments:[/bold] {len(list(msg.iter_attachments()))}",
-                title="Quick-Send Dry Run",
-                border_style="cyan",
-            )
-        )
-    elif draft:
-        console.print(f"[green]Saved draft for[/green] {to_header}")
-    else:
-        console.print(f"[green]Sent email to[/green] {to_header}")
+@app.command("send-file")
+def send_file(
+    file: Path = typer.Argument(..., help="Email file (.txt, .md, .html, .json, or .eml)."),
+    to: Optional[list[str]] = typer.Option(None, "--to", "-t", help="Override recipient email(s)."),
+    subject: Optional[str] = typer.Option(None, "--subject", "-s", help="Override email subject."),
+    cc: Optional[list[str]] = typer.Option(None, "--cc", help="Override CC recipient email(s)."),
+    bcc: Optional[list[str]] = typer.Option(None, "--bcc", help="Override BCC recipient email(s)."),
+    attach: Optional[list[Path]] = typer.Option(
+        None, "--attach", "--resume", "-a", help="Additional attachment file path (repeatable)."
+    ),
+    inline: Optional[list[Path]] = typer.Option(
+        None, "--inline", help="Inline image file path for HTML cid:<filename> (repeatable)."
+    ),
+    draft: bool = typer.Option(False, "--draft", "--drafts", help="Save to IMAP Drafts instead of sending."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Validate & preview without sending."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Send (or save as draft) a single email directly from a .txt, .md, .html, .json, or .eml file."""
+    _execute_single_mail(
+        file=file,
+        to=to,
+        subject=subject,
+        body=None,
+        text=None,
+        html=None,
+        cc=cc,
+        bcc=bcc,
+        attach=attach,
+        inline=inline,
+        draft=draft,
+        dry_run=dry_run,
+        yes=yes,
+        profile=profile,
+        db_path=db_path,
+        env_file=env_file,
+    )
 
 
 @account_app.command("add")
@@ -1418,12 +1537,12 @@ def account_list() -> None:
                         f"[cyan]Active .env account:[/cyan] {cfg.sender.from_email} "
                         f"({cfg.smtp.host}:{cfg.smtp.port}) from {fallback_env}\n"
                         "[yellow]No named profiles in accounts.json yet. "
-                        "Run 'mailsender account import-env personal' to save it, or 'mailsender account add' for another account.[/yellow]"
+                        "Run 'pyoutbox account import-env personal' to save it, or 'pyoutbox account add' for another account.[/yellow]"
                     )
                     return
             except ConfigError:
                 pass
-        console.print("[yellow]No saved account profiles. Add one with 'mailsender account add'.[/yellow]")
+        console.print("[yellow]No saved account profiles. Add one with 'pyoutbox account add'.[/yellow]")
         return
 
     table = Table(title="Saved Email Accounts")
@@ -1501,7 +1620,7 @@ def drafts_list(
 @drafts_app.command("send")
 def drafts_send(
     uid: Optional[list[str]] = typer.Option(
-        None, "--uid", "-u", help="Specific draft UID(s) from 'mailsender drafts list' (repeatable)."
+        None, "--uid", "-u", help="Specific draft UID(s) from 'pyoutbox drafts list' (repeatable)."
     ),
     all_drafts: bool = typer.Option(
         False, "--all", help="Send ALL drafts currently in your server Drafts folder."
@@ -1519,7 +1638,7 @@ def drafts_send(
     """Send ANY existing draft(s) from your mail server's Drafts folder via SMTP."""
     if not uid and not all_drafts:
         err_console.print(
-            "[red]Specify at least one --uid from 'mailsender drafts list', or pass --all.[/red]"
+            "[red]Specify at least one --uid from 'pyoutbox drafts list', or pass --all.[/red]"
         )
         raise typer.Exit(code=1)
 

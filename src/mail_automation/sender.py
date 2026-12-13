@@ -23,6 +23,7 @@ from mail_automation.smtp_client import (
     MailTransport,
     SmtpDeliveryError,
     SmtpTransport,
+    _load_media,
     build_mime_message,
 )
 from mail_automation.templates import load_template_text, render_campaign_message
@@ -152,6 +153,7 @@ def send_quick_email(
     bcc: str | None = None,
     attachments: Sequence[Path | str] = (),
     inline_images: Sequence[Path | str] = (),
+    pre_built_message: EmailMessage | None = None,
     draft_mode: bool = False,
     dry_run: bool = False,
     transport_factory: TransportFactory = SmtpTransport,
@@ -166,29 +168,45 @@ def send_quick_email(
         if not draft_mode and not config.smtp.host:
             raise CampaignSendError("MAILAUTO_SMTP_HOST must be configured.")
 
-    recipient = Recipient(
-        email=to_email.strip().lower(),
-        subject=subject,
-        body=body,
-        html_body=html_body,
-        cc=cc,
-        bcc=bcc,
-    )
-    rendered = render_campaign_message(
-        subject_template=subject,
-        html_template=None,
-        text_template=None,
-        recipient=recipient,
-        sender=config.sender,
-        transactional=True,
-    )
-    mime_msg = build_mime_message(
-        sender=config.sender,
-        recipient=recipient,
-        rendered=rendered,
-        attachments=attachments,
-        inline_images=inline_images,
-    )
+    if pre_built_message is not None:
+        mime_msg = pre_built_message
+        if not mime_msg.get("From"):
+            mime_msg["From"] = config.sender.from_email
+        for hdr, val in (("To", to_email), ("Subject", subject), ("Cc", cc), ("Bcc", bcc)):
+            if val:
+                if hdr in mime_msg:
+                    mime_msg.replace_header(hdr, val)
+                else:
+                    mime_msg[hdr] = val
+        for att_path in attachments:
+            filename, maintype, subtype, data = _load_media(att_path, None)
+            mime_msg.add_attachment(
+                data, maintype=maintype, subtype=subtype, filename=filename
+            )
+    else:
+        recipient = Recipient(
+            email=to_email.strip().lower(),
+            subject=subject,
+            body=body,
+            html_body=html_body,
+            cc=cc,
+            bcc=bcc,
+        )
+        rendered = render_campaign_message(
+            subject_template=subject,
+            html_template=None,
+            text_template=None,
+            recipient=recipient,
+            sender=config.sender,
+            transactional=True,
+        )
+        mime_msg = build_mime_message(
+            sender=config.sender,
+            recipient=recipient,
+            rendered=rendered,
+            attachments=attachments,
+            inline_images=inline_images,
+        )
     if dry_run:
         return mime_msg
 

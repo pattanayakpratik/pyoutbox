@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$VenvExe = Join-Path $RepoRoot ".venv\Scripts\mailsender.exe"
+$VenvExe = Join-Path $RepoRoot ".venv\Scripts\pyoutbox.exe"
 
 if (-not (Test-Path $VenvExe)) {
     throw "Expected virtualenv CLI at $VenvExe. Run 'pip install -e .[dev]' inside .venv first."
@@ -28,16 +28,16 @@ if [ -x "$GitBashExe" ]; then
 elif [ -x "$WslExe" ]; then
   exec "$WslExe" "`$@"
 else
-  echo "mailsender: executable not found at $VenvExe" >&2
+  echo "pyoutbox: executable not found at $VenvExe" >&2
   exit 1
 fi
 "@ -replace "`r`n", "`n"
 
-$BashTarget = Join-Path $BinDir "mailsender"
+$BashTarget = Join-Path $BinDir "pyoutbox"
 [System.IO.File]::WriteAllText($BashTarget, $BashScript, [System.Text.UTF8Encoding]::new($false))
 
 $CmdScript = "@echo off`r`n`"$VenvExe`" %*`r`n"
-$CmdTarget = Join-Path $BinDir "mailsender.cmd"
+$CmdTarget = Join-Path $BinDir "pyoutbox.cmd"
 [System.IO.File]::WriteAllText($CmdTarget, $CmdScript, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "Installed bash launcher: $BashTarget"

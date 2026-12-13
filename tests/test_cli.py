@@ -14,7 +14,7 @@ runner = CliRunner()
 def test_cli_version_flag() -> None:
     res = runner.invoke(app, ["--version"])
     assert res.exit_code == 0
-    assert "mailsender " in res.stdout
+    assert "pyoutbox " in res.stdout
 
 
 def test_cli_workflow_init_import_preview_dry_run_and_suppress(tmp_path: Path) -> None:
@@ -495,3 +495,51 @@ def test_cli_account_import_env_and_list(tmp_path: Path, monkeypatch) -> None:
     assert res_list_after.exit_code == 0
     assert "personal" in res_list_after.stdout
     assert "me@gmail.com" in res_list_after.stdout
+
+
+def test_cli_send_file_and_quick_send_from_txt(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "MAILAUTO_SMTP_HOST=smtp.gmail.com\n"
+        "MAILAUTO_FROM_EMAIL=me@gmail.com\n",
+        encoding="utf-8",
+    )
+    att = tmp_path / "resume.pdf"
+    att.write_bytes(b"%PDF-1.4")
+    txt_file = tmp_path / "email.txt"
+    txt_file.write_text(
+        "To: hr@company.com\n"
+        "Subject: Application via TXT\n"
+        f"Attach: {att}\n\n"
+        "Hello from a txt file!\n",
+        encoding="utf-8",
+    )
+
+    res_send_file = runner.invoke(
+        app, ["send-file", str(txt_file), "--dry-run", "--env-file", str(env_path)]
+    )
+    assert res_send_file.exit_code == 0
+    assert "hr@company.com" in res_send_file.stdout
+    assert "Application via TXT" in res_send_file.stdout
+    assert "Attachments: 1" in res_send_file.stdout
+
+    body_only = tmp_path / "body.txt"
+    body_only.write_text("Plain body only", encoding="utf-8")
+    res_quick = runner.invoke(
+        app,
+        [
+            "quick-send",
+            "--file",
+            str(body_only),
+            "--to",
+            "other@company.com",
+            "--subject",
+            "Override Subject",
+            "--dry-run",
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_quick.exit_code == 0
+    assert "other@company.com" in res_quick.stdout
+    assert "Override Subject" in res_quick.stdout
