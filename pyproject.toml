@@ -45,7 +45,9 @@ publish = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/pattanayakpratik"
+Homepage = "https://github.com/pattanayakpratik/pyoutbox"
+Repository = "https://github.com/pattanayakpratik/pyoutbox"
+Issues = "https://github.com/pattanayakpratik/pyoutbox/issues"
 Portfolio = "https://pattanayakpratik.vercel.app"
 
 [project.scripts]
