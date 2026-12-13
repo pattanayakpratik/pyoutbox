@@ -543,3 +543,24 @@ def test_cli_send_file_and_quick_send_from_txt(tmp_path: Path) -> None:
     assert res_quick.exit_code == 0
     assert "other@company.com" in res_quick.stdout
     assert "Override Subject" in res_quick.stdout
+
+
+def test_python_module_entrypoint_and_public_api() -> None:
+    import subprocess
+    import sys
+
+    import pyoutbox
+
+    assert pyoutbox.__version__ == "0.1.0"
+    assert callable(pyoutbox.send_quick_email)
+    assert callable(pyoutbox.run_campaign_send)
+    assert callable(pyoutbox.load_recipients)
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pyoutbox", "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "pyoutbox 0.1.0" in proc.stdout

@@ -81,3 +81,27 @@ pyoutbox suppress add bounced@example.com --reason bounced
 ```powershell
 pytest
 ```
+
+## Using as a Python Module (`python -m pyoutbox` or `import pyoutbox`)
+
+Run the CLI as a Python module:
+
+```powershell
+python -m pyoutbox --help
+python -m pyoutbox send-file examples/single_email.txt --dry-run
+```
+
+Or import PyOutbox directly in your own Python scripts:
+
+```python
+from pyoutbox import load_config, send_quick_email
+
+cfg = load_config(require_smtp=True, require_sender=True)
+send_quick_email(
+    config=cfg,
+    to_email="hr@company.com",
+    subject="Application",
+    body="Please find my resume attached.",
+    attachments=["resume.pdf"],
+)
+```
