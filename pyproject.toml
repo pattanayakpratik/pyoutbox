@@ -5,9 +5,28 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pyoutbox"
 version = "0.1.0"
-description = "PyOutbox — CLI for single & bulk emails, multi-provider accounts, and server drafts"
+description = "PyOutbox — CLI and Python library for single & bulk emails, multi-provider accounts, and server drafts"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [
+    { name = "Pratik Pattanayak", email = "mr.pratikpattanayak@gmail.com" },
+]
+keywords = ["email", "smtp", "imap", "cli", "bulk-email", "drafts", "pyoutbox"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Email",
+    "Topic :: Utilities",
+]
 dependencies = [
     "typer>=0.12.0",
     "rich>=13.7.0",
@@ -20,6 +39,14 @@ mx = ["dnspython>=2.6.0"]
 dev = [
     "pytest>=8.0.0",
 ]
+publish = [
+    "build>=1.2.0",
+    "twine>=5.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/pattanayakpratik"
+Portfolio = "https://pattanayakpratik.vercel.app"
 
 [project.scripts]
 pyoutbox = "pyoutbox.cli:app"
