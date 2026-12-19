@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -82,18 +83,27 @@ class AccountProfile:
 
     @classmethod
     def from_dict(cls, name: str, raw: dict[str, Any]) -> "AccountProfile":
+        if not isinstance(raw, dict):
+            raise AccountStoreError(f"Invalid profile entry for {name!r}.")
+        try:
+            email_val = str(raw["email"])
+            smtp_host_val = str(raw["smtp_host"])
+            smtp_port_val = int(raw.get("smtp_port", 587))
+            imap_port_val = int(raw.get("imap_port", 993))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AccountStoreError(f"Corrupt profile entry for {name!r}: {exc}") from exc
         return cls(
             name=name,
-            email=str(raw["email"]),
-            from_name=str(raw.get("from_name") or raw["email"]),
-            username=str(raw.get("username") or raw["email"]),
+            email=email_val,
+            from_name=str(raw.get("from_name") or email_val),
+            username=str(raw.get("username") or email_val),
             password=str(raw.get("password") or ""),
             provider=str(raw.get("provider") or "custom"),
-            smtp_host=str(raw["smtp_host"]),
-            smtp_port=int(raw.get("smtp_port", 587)),
+            smtp_host=smtp_host_val,
+            smtp_port=smtp_port_val,
             smtp_security=raw.get("smtp_security", "starttls"),
             imap_host=str(raw.get("imap_host") or ""),
-            imap_port=int(raw.get("imap_port", 993)),
+            imap_port=imap_port_val,
             reply_to=raw.get("reply_to"),
             drafts_mailbox=raw.get("drafts_mailbox"),
             unsubscribe_url=raw.get("unsubscribe_url"),
@@ -118,6 +128,10 @@ def _read_store(path: Path) -> dict[str, Any]:
 def _write_store(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def build_account_profile(
