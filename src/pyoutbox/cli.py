@@ -1685,6 +1685,119 @@ def drafts_send(
         err_console.print(f"[red]- {err}[/red]")
 
 
+@drafts_app.command("show")
+def drafts_show(
+    uid: str = typer.Argument(..., help="Draft UID from 'pyoutbox drafts list'."),
+    save_attachments: Optional[Path] = typer.Option(
+        None, "--save-attachments", "-o", help="Directory to save attachments into."
+    ),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Inspect a server draft's headers, decoded body, and attachments by UID."""
+    config = _load_app_config(env_file=env_file, profile=profile, require_imap=True)
+    try:
+        with ImapDraftTransport(config.imap) as transport:
+            msg = transport.read_draft(uid)
+            saved_paths = (
+                transport.save_attachments(msg, save_attachments)
+                if (save_attachments is not None and msg.attachments)
+                else []
+            )
+    except Exception as exc:
+        err_console.print(f"[red]Failed to read draft UID {uid}:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    att_summary = (
+        ", ".join(f"{a.filename} ({a.size} B)" for a in msg.attachments)
+        if msg.attachments
+        else "None"
+    )
+    header_info = (
+        f"[bold]UID:[/bold] {msg.uid}\n"
+        f"[bold]From:[/bold] {msg.from_addr or '(none)'}\n"
+        f"[bold]To:[/bold] {msg.to or '(none)'}\n"
+        f"[bold]Cc:[/bold] {msg.cc or 'None'}\n"
+        f"[bold]Date:[/bold] {msg.date or '(none)'}\n"
+        f"[bold]Subject:[/bold] {msg.subject or '(no subject)'}\n"
+        f"[bold]Attachments:[/bold] {att_summary}"
+    )
+    console.print(Panel(header_info, title=f"Server Draft {msg.uid}", border_style="cyan"))
+    console.print(Panel(msg.text_body or "(empty body)", title="Body"))
+
+    if saved_paths:
+        console.print(
+            "[green]Saved attachments:[/green] " + ", ".join(str(p) for p in saved_paths)
+        )
+
+
+@drafts_app.command("delete")
+def drafts_delete(
+    uid: Optional[list[str]] = typer.Option(
+        None, "--uid", "-u", help="Specific draft UID(s) from 'pyoutbox drafts list' (repeatable)."
+    ),
+    all_drafts: bool = typer.Option(
+        False, "--all", help="Delete ALL drafts currently in your server Drafts folder."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Show matching server drafts without deleting."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Delete selected or all drafts from your mail server's Drafts folder."""
+    if uid and all_drafts:
+        err_console.print("[red]Pass either --uid or --all, not both.[/red]")
+        raise typer.Exit(code=1)
+    if not uid and not all_drafts:
+        err_console.print(
+            "[red]Specify at least one --uid from 'pyoutbox drafts list', or pass --all.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    config = _load_app_config(env_file=env_file, profile=profile, require_imap=True)
+    try:
+        with ImapDraftTransport(config.imap) as transport:
+            if all_drafts:
+                items = transport.list_server_drafts(limit=0)
+                target_uids = [item.uid for item in items]
+            else:
+                target_uids = [u.strip() for u in (uid or []) if u.strip()]
+
+            if not target_uids:
+                console.print("[yellow]No matching drafts found on the mail server.[/yellow]")
+                return
+
+            if dry_run:
+                console.print(
+                    f"[cyan]Dry-run:[/cyan] would delete {len(target_uids)} server draft(s) "
+                    f"(UIDs: {', '.join(target_uids)})."
+                )
+                return
+
+            if not yes:
+                label = (
+                    f"ALL {len(target_uids)} draft(s)"
+                    if all_drafts
+                    else f"draft UID(s) {', '.join(target_uids)}"
+                )
+                if not typer.confirm(
+                    f"Permanently delete {label} from {config.imap.username or config.imap.host}?"
+                ):
+                    console.print("[yellow]Cancelled.[/yellow]")
+                    raise typer.Exit(code=0)
+
+            deleted_count = transport.delete_drafts_by_uid(target_uids)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        err_console.print(f"[red]Failed to delete server drafts:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Deleted {deleted_count} server draft(s).[/green]")
+
+
 @inbox_app.command("folders")
 def inbox_folders(
     profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),

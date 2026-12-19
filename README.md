@@ -97,14 +97,19 @@ pyoutbox inbox reply 104 --body "Received with thanks — let's schedule a call.
 pyoutbox inbox reply 104 --body "Sounds good!" --all
 ```
 
-### 5. List & Send Existing Mailbox Drafts
+### 5. List, Inspect, Send & Delete Existing Mailbox Drafts
 
 Works with any drafts in your mail server's Drafts folder (including drafts written in Gmail or Outlook webmail):
 
 ```bash
 pyoutbox drafts list
+pyoutbox drafts show 101
+pyoutbox drafts show 101 --save-attachments ./downloads
 pyoutbox drafts send --uid 101 --uid 102
 pyoutbox drafts send --all --fast
+pyoutbox drafts delete --uid 101 --dry-run
+pyoutbox drafts delete --uid 101 --yes
+pyoutbox drafts delete --all
 ```
 
 ### 6. Reusable Jinja2 Campaigns & Suppression Lists

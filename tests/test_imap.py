@@ -329,3 +329,51 @@ def test_imap_read_message_html_fallback_peek_mark_and_save_attachments(
         assert saved[1].name == "report_1.pdf"
         assert saved[0].read_bytes() == b"pdf-bytes-1"
         assert saved[1].read_bytes() == b"pdf-bytes-2"
+
+
+def test_imap_read_draft_uses_resolved_drafts_mailbox(monkeypatch) -> None:
+    draft_msg = EmailMessage()
+    draft_msg["From"] = "me@gmail.com"
+    draft_msg["To"] = "partner@example.com"
+    draft_msg["Cc"] = "team@example.com"
+    draft_msg["Subject"] = "Draft Proposal"
+    draft_msg.set_content("Draft body text.")
+    draft_msg.add_attachment(
+        b"deck-bytes",
+        maintype="application",
+        subtype="octet-stream",
+        filename="proposal.bin",
+    )
+    raw_bytes = draft_msg.as_bytes()
+
+    select_calls: list[tuple[str, bool]] = []
+    fake_client = MagicMock()
+    fake_client.list.return_value = (
+        "OK",
+        [b'(\\HasNoChildren \\Drafts) "/" "[Gmail]/Drafts"'],
+    )
+
+    def fake_select(mailbox, readonly=False):
+        select_calls.append((mailbox, readonly))
+        return ("OK", [b"1"])
+
+    def fake_uid(cmd, *args):
+        if cmd == "fetch" and args[1] == "(FLAGS BODY.PEEK[])":
+            return ("OK", [(b"1 (UID 202 FLAGS () BODY[] {300}", raw_bytes), b")"])
+        return ("NO", [])
+
+    fake_client.select.side_effect = fake_select
+    fake_client.uid.side_effect = fake_uid
+    monkeypatch.setattr("imaplib.IMAP4_SSL", lambda host, port, timeout: fake_client)
+
+    cfg = ImapConfig(host="imap.gmail.com", port=993, username="me@gmail.com", password="pw")
+    with ImapDraftTransport(cfg) as transport:
+        draft = transport.read_draft("202")
+        assert draft.uid == "202"
+        assert draft.to == "partner@example.com"
+        assert draft.cc == "team@example.com"
+        assert draft.subject == "Draft Proposal"
+        assert "Draft body text." in draft.text_body
+        assert len(draft.attachments) == 1
+        assert draft.attachments[0].filename == "proposal.bin"
+        assert select_calls[-1] == ('"[Gmail]/Drafts"', True)
