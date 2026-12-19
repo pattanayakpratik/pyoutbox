@@ -1,6 +1,6 @@
 # PyOutbox
 
-**PyOutbox** (`pyoutbox`) is a fast, multi-provider Python CLI and library for sending single or bulk tailored emails, managing multiple accounts, and creating or sending server-side drafts over standard **SMTP** and **IMAP**.
+**PyOutbox** (`pyoutbox`) is a fast, multi-provider Python CLI and library for sending single or bulk tailored emails, reading and replying to existing mail, managing multiple accounts, and inspecting, sending, or deleting server-side drafts over standard **SMTP** and **IMAP**.
 
 ## Installation
 
@@ -17,9 +17,10 @@ pip install "pyoutbox[mx]"
 ## Key Features
 
 - **Multi-Provider Account Profiles**: Built-in presets and domain auto-detection for **Gmail**, **Outlook / Office 365**, **Yahoo**, **Zoho**, **iCloud**, and custom SMTP/IMAP domains.
-- **Tailored Bulk CSV & JSON Campaigns**: Read `email` / `mail id`, `Subject`, `body`, `html_body`, `cc`, `bcc`, `attachment`, and `inline` columns with automatic deduplication, validation, and shared attachments (`--resume`).
+- **Inbox Reading & Threaded Replies (IMAP)**: Browse folders, search unread or filtered messages, read full bodies safely (`BODY.PEEK[]`), download attachments, toggle read/unread status, and send or draft threaded replies (`pyoutbox inbox`).
+- **Tailored Bulk CSV & JSON Campaigns**: Read `email` / `mail id`, `Subject`, `body`, `html_body`, `cc`, `bcc`, `attachment`, and `inline` columns with automatic deduplication, validation, and shared attachments (`--attach`).
 - **Single-Email Sending From Any Format**: Send or save drafts from `.txt`, `.md`, `.html`, `.json`, `.eml`, or inline CLI flags (`--to`, `--cc`, `--bcc`, `--subject`, `--body`).
-- **Server Drafts Workflow (IMAP)**: Create Gmail/IMAP drafts (`drafts-csv`), list **any** existing drafts in your mailbox (`drafts list`), and send them from the terminal (`drafts send`, `send-drafts`).
+- **Server Drafts Workflow (IMAP)**: Create drafts (`drafts-csv`), list **any** existing drafts in your mailbox (`drafts list`), inspect headers/body/attachments (`drafts show`), send from the terminal (`drafts send`, `send-drafts`), and delete unwanted drafts (`drafts delete`).
 - **Fast & Reliable**: Persistent batch SMTP connections, cached attachment reads, `--fast` mode, live progress bar, SQLite delivery tracking, suppression lists, and a failure-rate circuit breaker.
 
 ## Quick Start
@@ -47,16 +48,16 @@ Given a CSV with `mail id`, `Subject`, and `body` columns (plus optional `cc`, `
 
 ```bash
 # Preview and validate without sending
-pyoutbox send-csv applications.csv --resume resume.pdf --dry-run
+pyoutbox send-csv contacts.csv --attach proposal.pdf --dry-run
 
-# Create IMAP/Gmail drafts with your resume attached
-pyoutbox drafts-csv applications.csv --resume resume.pdf
+# Create IMAP/Gmail drafts with a shared attachment
+pyoutbox drafts-csv contacts.csv --attach proposal.pdf
 
 # Send the saved drafts later from the terminal (and clean up server drafts)
 pyoutbox send-drafts --fast
 
 # Or send directly in batches
-pyoutbox send-csv applications.csv --resume resume.pdf --fast
+pyoutbox send-csv contacts.csv --attach proposal.pdf --fast
 ```
 
 ### 3. Send a Single Email (`.txt`, `.md`, `.html`, `.json`, `.eml`, or CLI Flags)
@@ -67,20 +68,20 @@ pyoutbox send-file message.txt
 pyoutbox send-file message.md --draft
 
 # Send with inline CLI flags
-pyoutbox quick-send --to hr@company.com --cc lead@company.com --subject "Application" --body "Please find my resume attached." --attach resume.pdf
+pyoutbox quick-send --to partner@company.com --cc lead@company.com --subject "Project Update" --body "Please find the latest deck attached." --attach deck.pdf
 ```
 
 Example `message.txt`:
 
 ```text
-To: hr@company.com
+To: partner@company.com
 Cc: team@company.com
-Subject: Application for Python Engineer
-Resume: resume.pdf
+Subject: Quarterly Project Update
+Attachment: deck.pdf
 
-Hi Hiring Team,
+Hi Team,
 
-Please find my resume attached for your review.
+Please find the latest deck attached for your review.
 ```
 
 ### 4. Read & Reply to Existing Emails (`inbox`)
@@ -138,10 +139,10 @@ from pyoutbox import load_config, send_quick_email
 cfg = load_config(require_smtp=True, require_sender=True)
 send_quick_email(
     config=cfg,
-    to_email="hr@company.com",
-    subject="Application",
-    body="Please find my resume attached.",
-    attachments=["resume.pdf"],
+    to_email="partner@company.com",
+    subject="Project Update",
+    body="Please find the latest deck attached.",
+    attachments=["deck.pdf"],
 )
 ```
 
