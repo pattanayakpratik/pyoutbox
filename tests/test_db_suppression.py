@@ -120,3 +120,12 @@ def test_previously_sent_and_followup_candidates(tmp_path: Path) -> None:
     db.create_campaign(campaign_id="c1-fu", name="Follow-up", subject_template="", followup_of="c1")
     db.add_recipients("c1-fu", [Recipient(email="old@example.com", subject="Re: Intro", body="Ping")])
     assert db.get_followup_candidates("c1", after_days=7.0, now=now) == []
+
+    # Multi-recipient cells split into individual normalized addresses.
+    db.create_campaign(campaign_id="c2", name="Multi", subject_template="Hi")
+    db.add_recipients("c2", [Recipient(email="one@example.com, two@example.com", subject="Team")])
+    multi_rec = db.get_deliveries_to_send("c2")[0]
+    db.mark_delivery_sent(multi_rec.id)
+    all_sent = db.get_previously_sent_emails()
+    assert "one@example.com" in all_sent
+    assert "two@example.com" in all_sent

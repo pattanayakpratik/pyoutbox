@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -258,7 +259,19 @@ class MailDatabase:
                     f"SELECT DISTINCT email FROM deliveries WHERE status IN ({placeholders})",
                     statuses,
                 ).fetchall()
-        return {_normalize_email(row["email"]) for row in rows if row["email"]}
+        emails: set[str] = set()
+        for row in rows:
+            raw = row["email"]
+            if not raw:
+                continue
+            norm_full = _normalize_email(raw)
+            if norm_full:
+                emails.add(norm_full)
+            for part in re.split(r"[,;]", raw):
+                norm_part = _normalize_email(part)
+                if norm_part:
+                    emails.add(norm_part)
+        return emails
 
     def get_followup_candidates(
         self,
