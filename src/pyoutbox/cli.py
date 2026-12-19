@@ -305,7 +305,14 @@ def import_list(
     db = _open_db(config)
     suppressed = set(db.get_suppressed_map().keys())
     if skip_previously_sent:
-        suppressed |= db.get_previously_sent_emails(exclude_campaign_id=campaign)
+        prev_sent = db.get_previously_sent_emails(exclude_campaign_id=campaign)
+        newly_excluded = prev_sent - suppressed
+        if newly_excluded:
+            console.print(
+                f"[cyan]Cross-campaign guard:[/cyan] excluding {len(newly_excluded)} "
+                "previously-sent address(es)."
+            )
+        suppressed |= prev_sent
 
     try:
         report = load_recipients(
@@ -621,6 +628,12 @@ def send(
         console.print(f"[yellow]No pending recipients to process for campaign '{campaign}'.[/yellow]")
         raise typer.Exit(code=0)
 
+    try:
+        jitter_range = None if fast else parse_jitter(jitter)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid jitter:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
     if not dry_run and not yes:
         verb = "Save drafts for" if draft else "Send"
         confirmed = typer.confirm(
@@ -630,12 +643,6 @@ def send(
         if not confirmed:
             console.print("[yellow]Cancelled.[/yellow]")
             raise typer.Exit(code=0)
-
-    try:
-        jitter_range = None if fast else parse_jitter(jitter)
-    except ValueError as exc:
-        err_console.print(f"[red]Invalid jitter:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
 
     try:
         summary = _run_with_progress(
@@ -710,7 +717,14 @@ def _execute_csv_workflow(
 
     suppressed = set(db.get_suppressed_map().keys())
     if skip_previously_sent:
-        suppressed |= db.get_previously_sent_emails(exclude_campaign_id=campaign)
+        prev_sent = db.get_previously_sent_emails(exclude_campaign_id=campaign)
+        newly_excluded = prev_sent - suppressed
+        if newly_excluded:
+            console.print(
+                f"[cyan]Cross-campaign guard:[/cyan] excluding {len(newly_excluded)} "
+                "previously-sent address(es)."
+            )
+        suppressed |= prev_sent
     try:
         report = load_recipients(file, suppressed_emails=suppressed)
     except RecipientImportError as exc:
@@ -890,6 +904,12 @@ def send_drafts(
     console.print(
         f"[cyan]Selected drafted campaign:[/cyan] {camp.id} ({camp.name}) — {len(drafted)} drafts"
     )
+    try:
+        jitter_range = None if fast else parse_jitter(jitter)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid jitter:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
     if not dry_run and not yes:
         confirmed = typer.confirm(
             f"Send {len(drafted)} drafted emails for '{camp.id}' from {config.sender.from_email}?"
@@ -897,12 +917,6 @@ def send_drafts(
         if not confirmed:
             console.print("[yellow]Cancelled.[/yellow]")
             raise typer.Exit(code=0)
-
-    try:
-        jitter_range = None if fast else parse_jitter(jitter)
-    except ValueError as exc:
-        err_console.print(f"[red]Invalid jitter:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
 
     try:
         summary = _run_with_progress(
@@ -1127,11 +1141,15 @@ def follow_up(
     db = _open_db(config)
 
     fu_body = body
-    if fu_body == "-":
-        fu_body = sys.stdin.read()
-    elif text is not None:
-        fu_body = load_template_text(text, "text")
-    fu_html = load_template_text(html, "HTML") if html is not None else None
+    try:
+        if fu_body == "-":
+            fu_body = sys.stdin.read()
+        elif text is not None:
+            fu_body = load_template_text(text, "text")
+        fu_html = load_template_text(html, "HTML") if html is not None else None
+    except CampaignTemplateError as exc:
+        err_console.print(f"[red]Follow-up template error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
     if not fu_body and not fu_html:
         err_console.print("[red]Provide --body, --text, or --html for the follow-up message.[/red]")
         raise typer.Exit(code=1)
@@ -1151,7 +1169,11 @@ def follow_up(
         err_console.print(f"[red]Campaign not found:[/red] {campaign}")
         raise typer.Exit(code=1)
 
-    candidates = db.get_followup_candidates(campaign, after_days=after_days)
+    try:
+        candidates = db.get_followup_candidates(campaign, after_days=after_days)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid follow-up filter:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
     if not candidates:
         console.print(
             f"[yellow]No eligible follow-up recipients found for '{campaign}' "
@@ -1169,6 +1191,7 @@ def follow_up(
             console.print("[yellow]Cancelled.[/yellow]")
             raise typer.Exit(code=0)
 
+    followup_max_failure_rate = 0.25
     try:
         fu_id, _, summary = create_followup_campaign(
             db=db,
@@ -1183,6 +1206,7 @@ def follow_up(
             batch_delay_seconds=0.0 if fast else batch_delay,
             per_email_delay_seconds=0.0 if fast else email_delay,
             jitter=jitter_range,
+            max_failure_rate=followup_max_failure_rate,
             extra_attachments=attach or (),
         )
     except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
@@ -1200,7 +1224,7 @@ def follow_up(
         )
         return
 
-    _print_send_summary(summary, 0.25)
+    _print_send_summary(summary, followup_max_failure_rate)
 
 
 @app.command()
@@ -1848,17 +1872,17 @@ def drafts_send(
     )
 
     target_uids = None if all_drafts else list(uid or [])
-    if not dry_run and not yes:
-        label = "ALL drafts" if all_drafts else f"draft UID(s) {', '.join(target_uids or [])}"
-        if not typer.confirm(f"Send {label} from {config.imap.username or config.sender.from_email}?"):
-            console.print("[yellow]Cancelled.[/yellow]")
-            raise typer.Exit(code=0)
-
     try:
         jitter_range = None if fast else parse_jitter(jitter)
     except ValueError as exc:
         err_console.print(f"[red]Invalid jitter:[/red] {exc}")
         raise typer.Exit(code=1) from exc
+
+    if not dry_run and not yes:
+        label = "ALL drafts" if all_drafts else f"draft UID(s) {', '.join(target_uids or [])}"
+        if not typer.confirm(f"Send {label} from {config.imap.username or config.sender.from_email}?"):
+            console.print("[yellow]Cancelled.[/yellow]")
+            raise typer.Exit(code=0)
 
     try:
         sent_count, err_count, errors = send_server_drafts(

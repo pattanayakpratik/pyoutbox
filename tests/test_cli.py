@@ -889,7 +889,68 @@ def test_cli_skip_previously_sent_jitter_and_followup(tmp_path: Path, monkeypatc
         ],
     )
     assert res_skip.exit_code == 0, res_skip.output
+    assert "Cross-campaign guard:" in res_skip.output
     assert "fresh@example.com" in res_skip.output
+
+    # Negative --after-days and missing --text fail with clean errors (no traceback)
+    res_neg_days = runner.invoke(
+        app,
+        [
+            "follow-up",
+            "--campaign",
+            "prev",
+            "--after-days",
+            "-1",
+            "--body",
+            "Hi",
+            "--dry-run",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_neg_days.exit_code == 1
+    assert "Invalid follow-up filter" in res_neg_days.output
+
+    res_missing_tpl = runner.invoke(
+        app,
+        [
+            "follow-up",
+            "--campaign",
+            "prev",
+            "--text",
+            str(tmp_path / "does-not-exist.txt"),
+            "--dry-run",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_missing_tpl.exit_code == 1
+    assert "Follow-up template error" in res_missing_tpl.output
+
+    # send validates --jitter before prompting for confirmation
+    db.create_campaign(campaign_id="pending-camp", name="Pending", subject_template="Hi", transactional=True)
+    db.add_recipients("pending-camp", [Recipient(email="p@example.com", subject="Hi", body="Hello")])
+    res_send_jitter = runner.invoke(
+        app,
+        [
+            "send",
+            "--campaign",
+            "pending-camp",
+            "--jitter",
+            "9-1",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+        input="",
+    )
+    assert res_send_jitter.exit_code == 1
+    assert "Invalid jitter" in res_send_jitter.output
 
     # Invalid jitter fails cleanly
     res_bad_jitter = runner.invoke(
