@@ -487,3 +487,139 @@ def test_reply_to_message_threading_reply_all_and_draft_mode(tmp_path: Path) -> 
     assert draft_reply["Subject"] == "Re: Partnership Proposal"
     assert len(drafted_messages) == 1
     assert len(FakeTransport.sent_messages) == 1
+
+
+def test_jitter_parsing_and_randomized_delays(tmp_path: Path) -> None:
+    import random
+    import pytest
+    from pyoutbox.sender import parse_jitter, send_server_drafts
+
+    assert parse_jitter(None) is None
+    assert parse_jitter("  ") is None
+    assert parse_jitter("0.5-2.0") == (0.5, 2.0)
+    assert parse_jitter("1-3") == (1.0, 3.0)
+
+    for bad in ("1.5", "3-1", "-1-2", "a-b"):
+        with pytest.raises(ValueError):
+            parse_jitter(bad)
+
+    db, cfg = _setup_campaign(tmp_path, 3)
+    sleeps: list[float] = []
+    FakeTransport.sent_messages = []
+
+    run_campaign_send(
+        db=db,
+        config=cfg,
+        campaign_id="c1",
+        batch_size=10,
+        batch_delay_seconds=0.0,
+        per_email_delay_seconds=0.0,
+        jitter=(0.5, 1.5),
+        transport_factory=lambda s: FakeTransport(s),
+        sleep_fn=sleeps.append,
+        rng=random.Random(42),
+    )
+    assert len(sleeps) == 2
+    assert all(0.5 <= s <= 1.5 for s in sleeps)
+
+    msg = EmailMessage()
+    msg["From"] = "news@example.com"
+    msg["To"] = "a@example.com"
+    msg["Subject"] = "Draft"
+    msg.set_content("Hi")
+    raw = msg.as_bytes()
+
+    class FakeDraftImap(FakeTransport):
+        def fetch_raw_drafts(self, uids=None):
+            return [("1", raw), ("2", raw)]
+
+        def delete_drafts_by_uid(self, uids):
+            return len(uids)
+
+    draft_sleeps: list[float] = []
+    sent_cnt, err_cnt, _ = send_server_drafts(
+        config=cfg,
+        uids=None,
+        jitter=(0.2, 0.8),
+        transport_factory=lambda s: FakeTransport(s),
+        draft_transport_factory=lambda i: FakeDraftImap(cfg.smtp),
+        sleep_fn=draft_sleeps.append,
+        rng=random.Random(7),
+    )
+    assert sent_cnt == 2 and err_cnt == 0
+    assert len(draft_sleeps) == 1
+    assert 0.2 <= draft_sleeps[0] <= 0.8
+
+
+def test_create_followup_campaign_drafts_and_deduplicates(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from pyoutbox.sender import create_followup_campaign
+
+    cfg = _config(tmp_path)
+    db = MailDatabase(cfg.db_path)
+    db.init_schema()
+    db.create_campaign(campaign_id="wave1", name="Wave 1", subject_template="Intro", transactional=True)
+    db.add_recipients(
+        "wave1",
+        [
+            Recipient(email="a@example.com", name="Alice", subject="Hello Alice"),
+            Recipient(email="b@example.com", name="Bob", subject="Re: Existing Thread"),
+        ],
+    )
+    now = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(days=9)).isoformat()
+    for rec in db.get_deliveries_to_send("wave1"):
+        db.mark_delivery_sent(rec.id)
+    with db._connect() as conn:
+        conn.execute("UPDATE deliveries SET sent_at = ?", (old_ts,))
+
+    drafted: list[EmailMessage] = []
+
+    class FakeDraftImap(FakeTransport):
+        def send_message(self, message: EmailMessage) -> None:
+            drafted.append(message)
+
+    # Dry-run does not create a campaign or send drafts
+    _, dry_cands, dry_sum = create_followup_campaign(
+        db=db,
+        config=cfg,
+        source_campaign_id="wave1",
+        body="Just checking in, {{ name }}!",
+        after_days=7,
+        dry_run=True,
+        now=now,
+        draft_transport_factory=lambda i: FakeDraftImap(cfg.smtp),
+    )
+    assert len(dry_cands) == 2
+    assert dry_sum is not None and dry_sum.dry_run is True
+    assert drafted == []
+    assert len(db.list_campaigns()) == 1
+
+    # Draft creation threads subjects properly without double "Re:"
+    fu_id, cands, summary = create_followup_campaign(
+        db=db,
+        config=cfg,
+        source_campaign_id="wave1",
+        body="Just checking in, {{ name }}!",
+        after_days=7,
+        draft_mode=True,
+        now=now,
+        draft_transport_factory=lambda i: FakeDraftImap(cfg.smtp),
+    )
+    assert len(cands) == 2
+    assert summary is not None and summary.sent == 2 and summary.draft_mode is True
+    assert [str(m["Subject"]) for m in drafted] == ["Re: Hello Alice", "Re: Existing Thread"]
+    assert fu_id.startswith("wave1-followup-")
+
+    # Second run skips already-followed-up recipients
+    _, second_cands, second_sum = create_followup_campaign(
+        db=db,
+        config=cfg,
+        source_campaign_id="wave1",
+        body="Second ping",
+        after_days=7,
+        now=now,
+        draft_transport_factory=lambda i: FakeDraftImap(cfg.smtp),
+    )
+    assert second_cands == []
+    assert second_sum is None

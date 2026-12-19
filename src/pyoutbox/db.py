@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
     approved_by TEXT,
     attachments_json TEXT NOT NULL DEFAULT '[]',
     inline_images_json TEXT NOT NULL DEFAULT '[]',
+    followup_of TEXT,
     created_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'draft'
 );
@@ -98,6 +99,7 @@ class MailDatabase:
             conn.executescript(SCHEMA_SQL)
             self._ensure_column(conn, "campaigns", "attachments_json", "TEXT NOT NULL DEFAULT '[]'")
             self._ensure_column(conn, "campaigns", "inline_images_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "campaigns", "followup_of", "TEXT")
             self._ensure_column(conn, "deliveries", "subject", "TEXT")
             self._ensure_column(conn, "deliveries", "body", "TEXT")
             self._ensure_column(conn, "deliveries", "html_body", "TEXT")
@@ -130,6 +132,7 @@ class MailDatabase:
         approved_by: str | None = None,
         attachments: tuple[str, ...] = (),
         inline_images: tuple[str, ...] = (),
+        followup_of: str | None = None,
     ) -> Campaign:
         """Insert a new campaign record."""
         created_at = utc_now_iso()
@@ -139,8 +142,8 @@ class MailDatabase:
                 INSERT INTO campaigns (
                     id, name, subject_template, html_template_path,
                     text_template_path, transactional, approved_by, attachments_json,
-                    inline_images_json, created_at, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
+                    inline_images_json, followup_of, created_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
                 """,
                 (
                     campaign_id,
@@ -152,6 +155,7 @@ class MailDatabase:
                     approved_by,
                     json.dumps(list(attachments)),
                     json.dumps(list(inline_images)),
+                    followup_of,
                     created_at,
                 ),
             )
@@ -230,6 +234,82 @@ class MailDatabase:
                 rows,
             )
             return conn.total_changes - before
+
+    def get_previously_sent_emails(
+        self,
+        *,
+        exclude_campaign_id: str | None = None,
+        include_drafted: bool = False,
+    ) -> set[str]:
+        """Return normalized recipient addresses previously sent (or drafted) across campaigns."""
+        statuses = ("sent", "drafted") if include_drafted else ("sent",)
+        placeholders = ", ".join("?" for _ in statuses)
+        with self._connect() as conn:
+            if exclude_campaign_id:
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT email FROM deliveries
+                    WHERE status IN ({placeholders}) AND campaign_id != ?
+                    """,
+                    (*statuses, exclude_campaign_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT DISTINCT email FROM deliveries WHERE status IN ({placeholders})",
+                    statuses,
+                ).fetchall()
+        return {_normalize_email(row["email"]) for row in rows if row["email"]}
+
+    def get_followup_candidates(
+        self,
+        campaign_id: str,
+        *,
+        after_days: float = 7.0,
+        now: datetime | None = None,
+    ) -> list[DeliveryRecord]:
+        """Return sent deliveries older than after_days with no suppression or prior follow-up."""
+        if after_days < 0:
+            raise ValueError("after_days cannot be negative.")
+        reference = now or datetime.now(timezone.utc)
+        cutoff = reference - timedelta(days=after_days)
+        suppressed = set(self.get_suppressed_map().keys())
+
+        with self._connect() as conn:
+            followed_rows = conn.execute(
+                """
+                SELECT DISTINCT d.email
+                FROM deliveries d
+                JOIN campaigns c ON c.id = d.campaign_id
+                WHERE c.followup_of = ?
+                  AND d.status IN ('pending', 'drafted', 'sent')
+                """,
+                (campaign_id,),
+            ).fetchall()
+            already_followed = {_normalize_email(r["email"]) for r in followed_rows if r["email"]}
+
+            rows = conn.execute(
+                """
+                SELECT * FROM deliveries
+                WHERE campaign_id = ? AND status = 'sent' AND sent_at IS NOT NULL
+                ORDER BY id ASC
+                """,
+                (campaign_id,),
+            ).fetchall()
+
+        candidates: list[DeliveryRecord] = []
+        for row in rows:
+            email_norm = _normalize_email(row["email"])
+            if email_norm in suppressed or email_norm in already_followed:
+                continue
+            try:
+                sent_dt = datetime.fromisoformat(row["sent_at"])
+                if sent_dt.tzinfo is None:
+                    sent_dt = sent_dt.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                continue
+            if sent_dt <= cutoff:
+                candidates.append(self._row_to_delivery(row))
+        return candidates
 
     def get_latest_drafted_campaign(self) -> Campaign | None:
         """Return the newest campaign that still has drafted deliveries."""

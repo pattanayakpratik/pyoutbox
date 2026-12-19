@@ -34,6 +34,8 @@ from pyoutbox.models import (
 from pyoutbox.recipients import export_recipients, load_recipients
 from pyoutbox.sender import (
     CampaignSendError,
+    create_followup_campaign,
+    parse_jitter,
     reply_to_message,
     run_campaign_send,
     send_quick_email,
@@ -73,12 +75,14 @@ __all__ = [
     "SmtpTransport",
     "build_account_profile",
     "build_mime_message",
+    "create_followup_campaign",
     "export_recipients",
     "get_account",
     "list_accounts",
     "load_config",
     "load_recipients",
     "load_single_mail_file",
+    "parse_jitter",
     "remove_account",
     "reply_to_message",
     "run_campaign_send",

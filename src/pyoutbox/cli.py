@@ -44,6 +44,8 @@ from pyoutbox.recipients import (
 )
 from pyoutbox.sender import (
     CampaignSendError,
+    create_followup_campaign,
+    parse_jitter,
     reply_to_message,
     run_campaign_send,
     send_quick_email,
@@ -290,6 +292,11 @@ def import_list(
     check_mx: bool = typer.Option(
         False, "--check-mx", help="Verify domain MX records (requires dnspython)."
     ),
+    skip_previously_sent: bool = typer.Option(
+        False,
+        "--skip-previously-sent",
+        help="Skip addresses already sent in previous campaigns.",
+    ),
     db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
 ) -> None:
@@ -297,6 +304,8 @@ def import_list(
     config = _load_app_config(env_file=env_file, db_path=db_path)
     db = _open_db(config)
     suppressed = set(db.get_suppressed_map().keys())
+    if skip_previously_sent:
+        suppressed |= db.get_previously_sent_emails(exclude_campaign_id=campaign)
 
     try:
         report = load_recipients(
@@ -556,6 +565,9 @@ def send(
     batch_size: int = typer.Option(50, "--batch-size", help="Messages per SMTP batch."),
     batch_delay: float = typer.Option(1.0, "--batch-delay", help="Seconds to pause between batches."),
     email_delay: float = typer.Option(0.0, "--email-delay", help="Seconds to pause between emails."),
+    jitter: Optional[str] = typer.Option(
+        None, "--jitter", help="Randomized delay range in seconds (e.g. 0.5-2.0)."
+    ),
     fast: bool = typer.Option(False, "--fast", help="Disable delays between emails and batches."),
     max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient SMTP errors."),
     max_failure_rate: float = typer.Option(
@@ -620,6 +632,12 @@ def send(
             raise typer.Exit(code=0)
 
     try:
+        jitter_range = None if fast else parse_jitter(jitter)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid jitter:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    try:
         summary = _run_with_progress(
             total=len(pending),
             label="Saving drafts" if draft else "Sending",
@@ -629,6 +647,7 @@ def send(
             batch_size=batch_size,
             batch_delay_seconds=0.0 if fast else batch_delay,
             per_email_delay_seconds=0.0 if fast else email_delay,
+            jitter=jitter_range,
             max_retries=max_retries,
             max_failure_rate=max_failure_rate,
             min_sample_for_breaker=min_sample,
@@ -656,6 +675,8 @@ def _execute_csv_workflow(
     batch_size: int,
     batch_delay: float,
     email_delay: float,
+    jitter: Optional[str] = None,
+    skip_previously_sent: bool = False,
     max_retries: int,
     max_failure_rate: float,
     min_sample: int,
@@ -681,7 +702,15 @@ def _execute_csv_workflow(
             err_console.print(f"[red]Attachment file not found:[/red] {att_path}")
             raise typer.Exit(code=1)
 
+    try:
+        jitter_range = parse_jitter(jitter)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid jitter:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
     suppressed = set(db.get_suppressed_map().keys())
+    if skip_previously_sent:
+        suppressed |= db.get_previously_sent_emails(exclude_campaign_id=campaign)
     try:
         report = load_recipients(file, suppressed_emails=suppressed)
     except RecipientImportError as exc:
@@ -777,6 +806,7 @@ def _execute_csv_workflow(
             batch_size=batch_size,
             batch_delay_seconds=batch_delay,
             per_email_delay_seconds=email_delay,
+            jitter=jitter_range,
             max_retries=max_retries,
             max_failure_rate=max_failure_rate,
             min_sample_for_breaker=min_sample,
@@ -806,6 +836,9 @@ def send_drafts(
     ),
     email_delay: float = typer.Option(
         0.25, "--email-delay", help="Seconds to pause between each email."
+    ),
+    jitter: Optional[str] = typer.Option(
+        None, "--jitter", help="Randomized delay range in seconds (e.g. 0.5-2.0)."
     ),
     fast: bool = typer.Option(False, "--fast", help="Disable delays between emails and batches."),
     max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient SMTP errors."),
@@ -866,6 +899,12 @@ def send_drafts(
             raise typer.Exit(code=0)
 
     try:
+        jitter_range = None if fast else parse_jitter(jitter)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid jitter:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    try:
         summary = _run_with_progress(
             total=len(drafted),
             label="Sending drafts",
@@ -875,6 +914,7 @@ def send_drafts(
             batch_size=batch_size,
             batch_delay_seconds=0.0 if fast else batch_delay,
             per_email_delay_seconds=0.0 if fast else email_delay,
+            jitter=jitter_range,
             max_retries=max_retries,
             max_failure_rate=max_failure_rate,
             min_sample_for_breaker=min_sample,
@@ -914,7 +954,15 @@ def send_csv(
     email_delay: float = typer.Option(
         0.25, "--email-delay", help="Seconds to pause between each email."
     ),
+    jitter: Optional[str] = typer.Option(
+        None, "--jitter", help="Randomized delay range in seconds (e.g. 0.5-2.0)."
+    ),
     fast: bool = typer.Option(False, "--fast", help="Disable delays between emails and batches."),
+    skip_previously_sent: bool = typer.Option(
+        False,
+        "--skip-previously-sent",
+        help="Skip addresses already sent in previous campaigns.",
+    ),
     max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient errors."),
     max_failure_rate: float = typer.Option(
         0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
@@ -942,6 +990,8 @@ def send_csv(
         batch_size=batch_size,
         batch_delay=0.0 if fast else batch_delay,
         email_delay=0.0 if fast else email_delay,
+        jitter=None if fast else jitter,
+        skip_previously_sent=skip_previously_sent,
         max_retries=max_retries,
         max_failure_rate=max_failure_rate,
         min_sample=min_sample,
@@ -979,7 +1029,15 @@ def drafts_csv(
     email_delay: float = typer.Option(
         0.0, "--email-delay", help="Seconds to pause between each draft."
     ),
+    jitter: Optional[str] = typer.Option(
+        None, "--jitter", help="Randomized delay range in seconds (e.g. 0.5-2.0)."
+    ),
     fast: bool = typer.Option(False, "--fast", help="Disable delays between drafts and batches."),
+    skip_previously_sent: bool = typer.Option(
+        False,
+        "--skip-previously-sent",
+        help="Skip addresses already sent in previous campaigns.",
+    ),
     max_retries: int = typer.Option(2, "--max-retries", help="Retries on transient errors."),
     max_failure_rate: float = typer.Option(
         0.25, "--max-failure-rate", help="Pause if failure ratio exceeds this threshold."
@@ -1004,6 +1062,8 @@ def drafts_csv(
         batch_size=batch_size,
         batch_delay=0.0 if fast else batch_delay,
         email_delay=0.0 if fast else email_delay,
+        jitter=None if fast else jitter,
+        skip_previously_sent=skip_previously_sent,
         max_retries=max_retries,
         max_failure_rate=max_failure_rate,
         min_sample=min_sample,
@@ -1014,6 +1074,133 @@ def drafts_csv(
         db_path=db_path,
         env_file=env_file,
     )
+
+
+@app.command("follow-up")
+def follow_up(
+    campaign: str = typer.Option(
+        ..., "--campaign", "-c", help="Original campaign ID to follow up on."
+    ),
+    after_days: float = typer.Option(
+        7.0, "--after-days", help="Only follow up on deliveries sent at least N days ago."
+    ),
+    body: Optional[str] = typer.Option(
+        None, "--body", "-b", help="Follow-up message text (or '-' for stdin)."
+    ),
+    text: Optional[Path] = typer.Option(None, "--text", help="Read follow-up plain text from file."),
+    html: Optional[Path] = typer.Option(None, "--html", help="Read follow-up HTML from file."),
+    attach: Optional[list[Path]] = typer.Option(
+        None, "--attach", "-a", help="Attachment file path (repeatable)."
+    ),
+    send_now: bool = typer.Option(
+        False, "--send", help="Send follow-ups immediately via SMTP instead of saving drafts."
+    ),
+    batch_size: int = typer.Option(25, "--batch-size", help="Messages per batch."),
+    batch_delay: float = typer.Option(
+        0.0, "--batch-delay", help="Seconds to pause between batches."
+    ),
+    email_delay: float = typer.Option(
+        0.0, "--email-delay", help="Seconds to pause between each message."
+    ),
+    jitter: Optional[str] = typer.Option(
+        None, "--jitter", help="Randomized delay range in seconds (e.g. 0.5-2.0)."
+    ),
+    fast: bool = typer.Option(False, "--fast", help="Disable delays between emails and batches."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview eligible follow-up recipients without saving or sending."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Create follow-up drafts (or send with --send) for past sent deliveries of a campaign."""
+    draft_mode = not send_now
+    config = _load_app_config(
+        env_file=env_file,
+        db_path=db_path,
+        profile=profile,
+        require_smtp=not dry_run and not draft_mode,
+        require_imap=not dry_run and draft_mode,
+        require_sender=True,
+    )
+    db = _open_db(config)
+
+    fu_body = body
+    if fu_body == "-":
+        fu_body = sys.stdin.read()
+    elif text is not None:
+        fu_body = load_template_text(text, "text")
+    fu_html = load_template_text(html, "HTML") if html is not None else None
+    if not fu_body and not fu_html:
+        err_console.print("[red]Provide --body, --text, or --html for the follow-up message.[/red]")
+        raise typer.Exit(code=1)
+
+    for att_path in attach or []:
+        if not att_path.is_file():
+            err_console.print(f"[red]Attachment file not found:[/red] {att_path}")
+            raise typer.Exit(code=1)
+
+    try:
+        jitter_range = None if fast else parse_jitter(jitter)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid jitter:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if db.get_campaign(campaign) is None:
+        err_console.print(f"[red]Campaign not found:[/red] {campaign}")
+        raise typer.Exit(code=1)
+
+    candidates = db.get_followup_candidates(campaign, after_days=after_days)
+    if not candidates:
+        console.print(
+            f"[yellow]No eligible follow-up recipients found for '{campaign}' "
+            f"(older than {after_days:g} day(s)).[/yellow]"
+        )
+        return
+
+    console.print(
+        f"[cyan]Eligible follow-up recipients for '{campaign}':[/cyan] {len(candidates)} "
+        f"(sent >= {after_days:g} day(s) ago)"
+    )
+    if not dry_run and not yes:
+        verb = "Save follow-up drafts for" if draft_mode else "Send follow-ups to"
+        if not typer.confirm(f"{verb} {len(candidates)} recipients from {config.sender.from_email}?"):
+            console.print("[yellow]Cancelled.[/yellow]")
+            raise typer.Exit(code=0)
+
+    try:
+        fu_id, _, summary = create_followup_campaign(
+            db=db,
+            config=config,
+            source_campaign_id=campaign,
+            body=fu_body or "",
+            html_body=fu_html,
+            after_days=after_days,
+            draft_mode=draft_mode,
+            dry_run=dry_run,
+            batch_size=batch_size,
+            batch_delay_seconds=0.0 if fast else batch_delay,
+            per_email_delay_seconds=0.0 if fast else email_delay,
+            jitter=jitter_range,
+            extra_attachments=attach or (),
+        )
+    except (CampaignSendError, CampaignTemplateError, ValueError) as exc:
+        err_console.print(f"[red]Follow-up failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if summary is None:
+        console.print("[yellow]No eligible follow-up recipients found.[/yellow]")
+        return
+
+    if dry_run:
+        console.print(
+            f"[cyan]Dry-run:[/cyan] {len(candidates)} follow-up "
+            f"{'draft(s)' if draft_mode else 'email(s)'} ready (campaign ID: {fu_id})."
+        )
+        return
+
+    _print_send_summary(summary, 0.25)
 
 
 @app.command()
@@ -1633,6 +1820,9 @@ def drafts_send(
         False, "--all", help="Send ALL drafts currently in your server Drafts folder."
     ),
     email_delay: float = typer.Option(0.25, "--email-delay", help="Seconds between sends."),
+    jitter: Optional[str] = typer.Option(
+        None, "--jitter", help="Randomized delay range in seconds (e.g. 0.5-2.0)."
+    ),
     fast: bool = typer.Option(False, "--fast", help="Disable delay between sends."),
     keep_server_drafts: bool = typer.Option(
         False, "--keep-server-drafts", help="Keep sent drafts in the server Drafts folder."
@@ -1665,11 +1855,18 @@ def drafts_send(
             raise typer.Exit(code=0)
 
     try:
+        jitter_range = None if fast else parse_jitter(jitter)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid jitter:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    try:
         sent_count, err_count, errors = send_server_drafts(
             config=config,
             uids=target_uids,
             keep_server_drafts=keep_server_drafts,
             per_email_delay_seconds=0.0 if fast else email_delay,
+            jitter=jitter_range,
             dry_run=dry_run,
         )
     except Exception as exc:

@@ -74,3 +74,49 @@ def test_suppression_crud_and_bulk_upsert(tmp_path: Path) -> None:
 
     assert db.remove_suppression("spam@example.com") is True
     assert db.remove_suppression("spam@example.com") is False
+
+
+def test_previously_sent_and_followup_candidates(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    db = MailDatabase(tmp_path / "outreach.db")
+    db.init_schema()
+
+    db.create_campaign(campaign_id="c1", name="Wave 1", subject_template="Hello")
+    db.add_recipients(
+        "c1",
+        [
+            Recipient(email="old@example.com", name="Old", subject="Intro"),
+            Recipient(email="recent@example.com", name="Recent", subject="Intro"),
+            Recipient(email="sup@example.com", name="Sup", subject="Intro"),
+            Recipient(email="draft@example.com", name="Draft", subject="Intro"),
+        ],
+    )
+    recs = {r.email: r for r in db.get_deliveries_to_send("c1")}
+    db.mark_delivery_sent(recs["old@example.com"].id)
+    db.mark_delivery_sent(recs["recent@example.com"].id)
+    db.mark_delivery_sent(recs["sup@example.com"].id)
+    db.mark_delivery_drafted(recs["draft@example.com"].id, draft_message_id="<d-1@example.com>")
+    db.add_suppression("sup@example.com", "unsubscribed")
+
+    now = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(days=10)).isoformat()
+    recent_ts = (now - timedelta(days=2)).isoformat()
+    with db._connect() as conn:
+        conn.execute("UPDATE deliveries SET sent_at = ? WHERE email = ?", (old_ts, "old@example.com"))
+        conn.execute("UPDATE deliveries SET sent_at = ? WHERE email = ?", (old_ts, "sup@example.com"))
+        conn.execute("UPDATE deliveries SET sent_at = ? WHERE email = ?", (recent_ts, "recent@example.com"))
+
+    sent_only = db.get_previously_sent_emails()
+    assert sent_only == {"old@example.com", "recent@example.com", "sup@example.com"}
+    assert "old@example.com" not in db.get_previously_sent_emails(exclude_campaign_id="c1")
+    with_drafts = db.get_previously_sent_emails(include_drafted=True)
+    assert "draft@example.com" in with_drafts
+
+    candidates = db.get_followup_candidates("c1", after_days=7.0, now=now)
+    assert [c.email for c in candidates] == ["old@example.com"]
+
+    # Once a follow-up campaign targets old@example.com, it should not reappear.
+    db.create_campaign(campaign_id="c1-fu", name="Follow-up", subject_template="", followup_of="c1")
+    db.add_recipients("c1-fu", [Recipient(email="old@example.com", subject="Re: Intro", body="Ping")])
+    assert db.get_followup_candidates("c1", after_days=7.0, now=now) == []
