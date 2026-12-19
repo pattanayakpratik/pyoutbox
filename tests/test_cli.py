@@ -690,3 +690,130 @@ def test_cli_inbox_commands(tmp_path: Path, monkeypatch) -> None:
     )
     assert res_send.exit_code == 0, res_send.output
     assert "Sent reply to partner@example.com" in res_send.output
+
+
+def test_cli_drafts_show_and_delete(tmp_path: Path, monkeypatch) -> None:
+    from pyoutbox.imap_client import FullMailMessage, MailAttachment, ServerDraftSummary
+
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "\n".join(
+            [
+                "PYOUTBOX_SMTP_HOST=smtp.example.com",
+                "PYOUTBOX_SMTP_PORT=587",
+                "PYOUTBOX_SMTP_SECURITY=starttls",
+                "PYOUTBOX_SMTP_USERNAME=me@example.com",
+                "PYOUTBOX_SMTP_PASSWORD=app-pass-placeholder",
+                "PYOUTBOX_FROM_NAME=Tester",
+                "PYOUTBOX_FROM_EMAIL=me@example.com",
+                "PYOUTBOX_IMAP_HOST=imap.example.com",
+                "PYOUTBOX_IMAP_PORT=993",
+                "PYOUTBOX_IMAP_USERNAME=me@example.com",
+                "PYOUTBOX_IMAP_PASSWORD=app-pass-placeholder",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    sample_draft = FullMailMessage(
+        uid="105",
+        message_id="<draft-105@example.com>",
+        references="",
+        from_addr="me@example.com",
+        to="client@example.com",
+        cc="ops@example.com",
+        reply_to="",
+        subject="Proposal Draft",
+        date="Sat, 19 Dec 2026 10:00:00 +0000",
+        text_body="Draft content for review.",
+        html_body=None,
+        attachments=(MailAttachment("proposal.txt", "text/plain", 7, b"content"),),
+        is_read=False,
+    )
+
+    deleted_calls: list[list[str]] = []
+    server_drafts: list[ServerDraftSummary] = [
+        ServerDraftSummary("105", "<draft-105@example.com>", "client@example.com", "", "Proposal Draft", ""),
+        ServerDraftSummary("106", "<draft-106@example.com>", "other@example.com", "", "Second Draft", ""),
+    ]
+
+    class FakeDraftsTransport:
+        def __init__(self, config) -> None:
+            self.config = config
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def read_draft(self, uid: str) -> FullMailMessage:
+            assert uid == "105"
+            return sample_draft
+
+        def save_attachments(self, message: FullMailMessage, dest_dir: Path) -> list[Path]:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            out = dest_dir / "proposal.txt"
+            out.write_bytes(b"content")
+            return [out]
+
+        def list_server_drafts(self, *, limit: int = 50):
+            return list(server_drafts)
+
+        def delete_drafts_by_uid(self, uids):
+            deleted_calls.append(list(uids))
+            return len(uids)
+
+    monkeypatch.setattr("pyoutbox.cli.ImapDraftTransport", FakeDraftsTransport)
+
+    # Show draft with attachment download
+    att_out = tmp_path / "draft_att"
+    res_show = runner.invoke(
+        app,
+        ["drafts", "show", "105", "--save-attachments", str(att_out), "--env-file", str(env_path)],
+    )
+    assert res_show.exit_code == 0, res_show.output
+    assert "Proposal Draft" in res_show.output
+    assert "Draft content for review." in res_show.output
+    assert "client@example.com" in res_show.output
+    assert (att_out / "proposal.txt").read_bytes() == b"content"
+
+    # Missing or conflicting selectors fail cleanly
+    res_missing = runner.invoke(app, ["drafts", "delete", "--env-file", str(env_path)])
+    assert res_missing.exit_code == 1
+    res_both = runner.invoke(
+        app, ["drafts", "delete", "--uid", "105", "--all", "--env-file", str(env_path)]
+    )
+    assert res_both.exit_code == 1
+
+    # Dry-run shows target UIDs without deleting
+    res_dry = runner.invoke(
+        app, ["drafts", "delete", "--uid", "105", "--dry-run", "--env-file", str(env_path)]
+    )
+    assert res_dry.exit_code == 0, res_dry.output
+    assert "105" in res_dry.output
+    assert deleted_calls == []
+
+    # Delete specific UIDs with --yes
+    res_del = runner.invoke(
+        app, ["drafts", "delete", "--uid", "105", "--yes", "--env-file", str(env_path)]
+    )
+    assert res_del.exit_code == 0, res_del.output
+    assert "Deleted 1 server draft(s)." in res_del.output
+    assert deleted_calls[-1] == ["105"]
+
+    # Delete all drafts with --yes
+    res_del_all = runner.invoke(
+        app, ["drafts", "delete", "--all", "--yes", "--env-file", str(env_path)]
+    )
+    assert res_del_all.exit_code == 0, res_del_all.output
+    assert "Deleted 2 server draft(s)." in res_del_all.output
+    assert deleted_calls[-1] == ["105", "106"]
+
+    # Delete all when server drafts are empty
+    server_drafts.clear()
+    res_empty = runner.invoke(
+        app, ["drafts", "delete", "--all", "--yes", "--env-file", str(env_path)]
+    )
+    assert res_empty.exit_code == 0, res_empty.output
+    assert "No matching drafts found" in res_empty.output

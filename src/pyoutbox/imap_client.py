@@ -435,6 +435,13 @@ class ImapDraftTransport:
                 raw_list.append((uid_match.group(1), item[1]))
         return raw_list
 
+    def read_draft(self, uid: str) -> FullMailMessage:
+        """Read a single draft by UID from the resolved Drafts mailbox (BODY.PEEK[])."""
+        if self._client is None:
+            self.connect()
+        assert self._drafts_mailbox is not None
+        return self.read_message(uid, folder=self._drafts_mailbox, mark_read=False)
+
     def delete_drafts_by_uid(self, uids: Sequence[str]) -> int:
         """Delete drafts by IMAP UID from the server Drafts folder."""
         clean_uids = [u.strip() for u in uids if u.strip()]
