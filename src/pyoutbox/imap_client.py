@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email
 import email.policy
+import email.utils
 import imaplib
 import re
 import time
@@ -220,6 +221,7 @@ class ImapDraftTransport:
         """Connect over TLS, authenticate, and resolve the Drafts mailbox."""
         if self._client is not None:
             return
+        client: imaplib.IMAP4_SSL | None = None
         try:
             client = imaplib.IMAP4_SSL(
                 self.config.host,
@@ -244,11 +246,21 @@ class ImapDraftTransport:
                     )
             self._client = client
         except imaplib.IMAP4.error as exc:
+            if client is not None:
+                try:
+                    client.logout()
+                except Exception:
+                    pass
             raise SmtpDeliveryError(
                 f"IMAP authentication or setup failed for {self.config.username!r}: {exc}",
                 transient=False,
             ) from exc
         except (OSError, TimeoutError) as exc:
+            if client is not None:
+                try:
+                    client.logout()
+                except Exception:
+                    pass
             raise SmtpDeliveryError(
                 f"IMAP connection failed to {self.config.host}:{self.config.port}: {exc}",
                 transient=True,
@@ -340,10 +352,15 @@ class ImapDraftTransport:
             hdr_msg = email.message_from_bytes(item[1], policy=email.policy.default)
             hdr_id = str(hdr_msg.get("Message-ID") or "").strip()
             hdr_subj = str(hdr_msg.get("Subject") or "").strip()
-            hdr_to = str(hdr_msg.get("To") or "").strip().lower()
+            hdr_to = str(hdr_msg.get("To") or "").strip()
+            hdr_to_addrs = {
+                addr.strip().lower()
+                for _, addr in email.utils.getaddresses([hdr_to])
+                if addr.strip()
+            }
 
             matched = bool(hdr_id and hdr_id in msg_ids) or any(
-                (t_email in hdr_to) and (t_subj == hdr_subj)
+                (t_email in hdr_to_addrs or t_email == hdr_to.lower()) and (t_subj == hdr_subj)
                 for t_email, t_subj in to_subject_pairs
             )
             if matched:
