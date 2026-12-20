@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Mapping
@@ -156,8 +157,8 @@ def load_config(
         timeout = float(raw_timeout)
     except ValueError as exc:
         raise ConfigError(f"Invalid PYOUTBOX_SMTP_TIMEOUT: {raw_timeout!r}") from exc
-    if timeout <= 0:
-        raise ConfigError("PYOUTBOX_SMTP_TIMEOUT must be positive.")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ConfigError("PYOUTBOX_SMTP_TIMEOUT must be a finite positive number.")
 
     username = env.get("PYOUTBOX_SMTP_USERNAME", "").strip() or from_email
     password = env.get("PYOUTBOX_SMTP_PASSWORD", "")

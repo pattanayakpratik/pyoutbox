@@ -172,9 +172,10 @@ class SmtpTransport:
         if self._client is not None:
             return
         tls_context = ssl.create_default_context()
+        client: smtplib.SMTP | None = None
         try:
             if self.config.security == "ssl":
-                client: smtplib.SMTP = smtplib.SMTP_SSL(
+                client = smtplib.SMTP_SSL(
                     self.config.host,
                     self.config.port,
                     timeout=self.config.timeout_seconds,
@@ -195,17 +196,32 @@ class SmtpTransport:
                 client.login(self.config.username, self.config.password)
             self._client = client
         except smtplib.SMTPAuthenticationError as exc:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
             raise SmtpDeliveryError(
                 f"SMTP authentication failed for user {self.config.username!r} "
                 f"(code {exc.smtp_code}).",
                 transient=False,
             ) from exc
         except smtplib.SMTPResponseException as exc:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
             raise SmtpDeliveryError(
                 f"SMTP connection error (code {exc.smtp_code}): {exc.smtp_error!r}",
                 transient=_is_transient_smtp_code(exc.smtp_code),
             ) from exc
         except (OSError, smtplib.SMTPException) as exc:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
             raise SmtpDeliveryError(
                 f"SMTP connection failed to {self.config.host}:{self.config.port}: {exc}",
                 transient=True,

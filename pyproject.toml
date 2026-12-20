@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyoutbox"
-version = "0.1.3"
+version = "0.1.4"
 description = "Fast, multi-provider Python CLI and library for single & bulk emails, attachments, and IMAP drafts."
 readme = "README.md"
 license = "MIT"

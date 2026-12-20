@@ -273,15 +273,15 @@ def load_recipients(
                 continue
             bcc_value = ", ".join(parsed_bcc)
 
-        if email in seen:
-            duplicate_count += 1
-            continue
-        seen.add(email)
-
         eligible_emails = [addr for addr in parsed_emails if addr not in suppressed]
         if not eligible_emails:
             suppressed_count += 1
             continue
+        dedup_key = ", ".join(sorted(eligible_emails))
+        if dedup_key in seen:
+            duplicate_count += 1
+            continue
+        seen.add(dedup_key)
         email = ", ".join(eligible_emails)
 
         attributes = {

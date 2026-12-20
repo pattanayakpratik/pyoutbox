@@ -817,3 +817,218 @@ def test_cli_drafts_show_and_delete(tmp_path: Path, monkeypatch) -> None:
     )
     assert res_empty.exit_code == 0, res_empty.output
     assert "No matching drafts found" in res_empty.output
+
+
+def test_cli_skip_previously_sent_jitter_and_followup(tmp_path: Path, monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from pyoutbox.db import MailDatabase
+    from pyoutbox.models import Recipient
+
+    db_path = tmp_path / "m3.db"
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "\n".join(
+            [
+                "PYOUTBOX_SMTP_HOST=smtp.example.com",
+                "PYOUTBOX_SMTP_PORT=587",
+                "PYOUTBOX_SMTP_SECURITY=starttls",
+                "PYOUTBOX_SMTP_USERNAME=me@example.com",
+                "PYOUTBOX_SMTP_PASSWORD=app-pass-placeholder",
+                "PYOUTBOX_FROM_NAME=Tester",
+                "PYOUTBOX_FROM_EMAIL=me@example.com",
+                "PYOUTBOX_IMAP_HOST=imap.example.com",
+                "PYOUTBOX_IMAP_PORT=993",
+                "PYOUTBOX_IMAP_USERNAME=me@example.com",
+                "PYOUTBOX_IMAP_PASSWORD=app-pass-placeholder",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    db = MailDatabase(db_path)
+    db.init_schema()
+    db.create_campaign(campaign_id="prev", name="Previous", subject_template="Hi", transactional=True)
+    db.add_recipients(
+        "prev",
+        [
+            Recipient(email="already@example.com", name="Alice", subject="Intro"),
+            Recipient(email="recent@example.com", name="Bob", subject="Intro"),
+        ],
+    )
+    recs = {r.email: r for r in db.get_deliveries_to_send("prev")}
+    db.mark_delivery_sent(recs["already@example.com"].id)
+    db.mark_delivery_sent(recs["recent@example.com"].id)
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    recent_ts = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    with db._connect() as conn:
+        conn.execute("UPDATE deliveries SET sent_at = ? WHERE email = ?", (old_ts, "already@example.com"))
+        conn.execute("UPDATE deliveries SET sent_at = ? WHERE email = ?", (recent_ts, "recent@example.com"))
+
+    csv_file = tmp_path / "new.csv"
+    csv_file.write_text(
+        "email,subject,body\n"
+        "already@example.com,Hello,Body\n"
+        "fresh@example.com,Hello,Body\n",
+        encoding="utf-8",
+    )
+
+    # send-csv --skip-previously-sent skips already@example.com
+    res_skip = runner.invoke(
+        app,
+        [
+            "send-csv",
+            str(csv_file),
+            "--skip-previously-sent",
+            "--jitter",
+            "0.2-0.5",
+            "--dry-run",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_skip.exit_code == 0, res_skip.output
+    assert "Cross-campaign guard:" in res_skip.output
+    assert "fresh@example.com" in res_skip.output
+
+    # Negative --after-days and missing --text fail with clean errors (no traceback)
+    res_neg_days = runner.invoke(
+        app,
+        [
+            "follow-up",
+            "--campaign",
+            "prev",
+            "--after-days",
+            "-1",
+            "--body",
+            "Hi",
+            "--dry-run",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_neg_days.exit_code == 1
+    assert "Invalid follow-up filter" in res_neg_days.output
+
+    res_missing_tpl = runner.invoke(
+        app,
+        [
+            "follow-up",
+            "--campaign",
+            "prev",
+            "--text",
+            str(tmp_path / "does-not-exist.txt"),
+            "--dry-run",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_missing_tpl.exit_code == 1
+    assert "Follow-up template error" in res_missing_tpl.output
+
+    # send validates --jitter before prompting for confirmation
+    db.create_campaign(campaign_id="pending-camp", name="Pending", subject_template="Hi", transactional=True)
+    db.add_recipients("pending-camp", [Recipient(email="p@example.com", subject="Hi", body="Hello")])
+    res_send_jitter = runner.invoke(
+        app,
+        [
+            "send",
+            "--campaign",
+            "pending-camp",
+            "--jitter",
+            "9-1",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+        input="",
+    )
+    assert res_send_jitter.exit_code == 1
+    assert "Invalid jitter" in res_send_jitter.output
+
+    # Invalid jitter fails cleanly
+    res_bad_jitter = runner.invoke(
+        app,
+        [
+            "send-csv",
+            str(csv_file),
+            "--jitter",
+            "5-1",
+            "--dry-run",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_bad_jitter.exit_code == 1
+    assert "Invalid jitter" in res_bad_jitter.output
+
+    # follow-up dry-run finds only the 10-day-old sent delivery
+    res_fu_dry = runner.invoke(
+        app,
+        [
+            "follow-up",
+            "--campaign",
+            "prev",
+            "--after-days",
+            "7",
+            "--body",
+            "Following up!",
+            "--dry-run",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_fu_dry.exit_code == 0, res_fu_dry.output
+    assert "1 follow-up draft(s) ready" in res_fu_dry.output
+
+    # follow-up draft execution (mocked IMAP draft transport)
+    saved_drafts: list[object] = []
+
+    class FakeDraftImap:
+        def __init__(self, config) -> None:
+            self.config = config
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def send_message(self, message) -> None:
+            saved_drafts.append(message)
+
+    from pyoutbox.sender import create_followup_campaign as real_create_followup
+
+    monkeypatch.setattr(
+        "pyoutbox.cli.create_followup_campaign",
+        lambda **kwargs: real_create_followup(draft_transport_factory=FakeDraftImap, **kwargs),
+    )
+    res_fu = runner.invoke(
+        app,
+        [
+            "follow-up",
+            "--campaign",
+            "prev",
+            "--after-days",
+            "7",
+            "--body",
+            "Following up!",
+            "--yes",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_path),
+        ],
+    )
+    assert res_fu.exit_code == 0, res_fu.output
+    assert len(saved_drafts) == 1

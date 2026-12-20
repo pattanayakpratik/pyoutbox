@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import email
 import email.policy
+import random
 import time
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import getaddresses, parseaddr
 from pathlib import Path
@@ -36,6 +38,45 @@ ProgressCallback = Callable[[DeliveryRecord, str], None]
 
 class CampaignSendError(RuntimeError):
     """Raised when pre-flight checks fail before sending begins."""
+
+
+def parse_jitter(value: str | None) -> tuple[float, float] | None:
+    """Parse a 'MIN-MAX' jitter specification (in seconds) into (min_s, max_s)."""
+    if value is None or not value.strip():
+        return None
+    raw = value.strip()
+    if "-" not in raw:
+        raise ValueError(
+            f"Invalid --jitter value {value!r}. Expected 'MIN-MAX' (e.g. 0.5-2.0)."
+        )
+    parts = raw.split("-", 1)
+    try:
+        min_s = float(parts[0].strip())
+        max_s = float(parts[1].strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid --jitter value {value!r}. Expected numeric 'MIN-MAX' (e.g. 0.5-2.0)."
+        ) from exc
+    _validate_jitter((min_s, max_s))
+    return (min_s, max_s)
+
+
+def _validate_jitter(jitter: tuple[float, float] | None) -> None:
+    if jitter is None:
+        return
+    min_s, max_s = jitter
+    if min_s < 0 or max_s < 0:
+        raise ValueError("Jitter bounds cannot be negative.")
+    if min_s > max_s:
+        raise ValueError(f"Jitter minimum ({min_s}) cannot exceed maximum ({max_s}).")
+
+
+def _resolve_delay(
+    fixed_delay: float, jitter: tuple[float, float] | None, rng: random.Random
+) -> float:
+    if jitter is not None:
+        return rng.uniform(jitter[0], jitter[1])
+    return fixed_delay
 
 
 def _record_to_recipient(record: DeliveryRecord) -> Recipient:
@@ -226,12 +267,15 @@ def send_server_drafts(
     uids: Sequence[str] | None = None,
     keep_server_drafts: bool = False,
     per_email_delay_seconds: float = 0.25,
+    jitter: tuple[float, float] | None = None,
     dry_run: bool = False,
     transport_factory: TransportFactory = SmtpTransport,
     draft_transport_factory: DraftTransportFactory = ImapDraftTransport,
     sleep_fn: Callable[[float], None] = time.sleep,
+    rng: random.Random | None = None,
 ) -> tuple[int, int, list[str]]:
     """Fetch any existing drafts from IMAP Drafts, send them via SMTP, and delete sent UIDs."""
+    _validate_jitter(jitter)
     if not config.imap.host:
         raise CampaignSendError("PYOUTBOX_IMAP_HOST (or PYOUTBOX_SMTP_HOST) must be configured.")
     if not dry_run and not config.smtp.host:
@@ -248,6 +292,7 @@ def send_server_drafts(
 
     sent_uids: list[str] = []
     errors: list[str] = []
+    rand = rng or random.Random()
     with transport_factory(config.smtp) as smtp_transport:
         for idx, (uid, raw_bytes) in enumerate(raw_drafts):
             msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
@@ -261,8 +306,10 @@ def send_server_drafts(
                 sent_uids.append(uid)
             except Exception as exc:
                 errors.append(f"UID {uid}: {exc}")
-            if per_email_delay_seconds > 0 and idx < len(raw_drafts) - 1:
-                sleep_fn(per_email_delay_seconds)
+            if (per_email_delay_seconds > 0 or jitter is not None) and idx < len(raw_drafts) - 1:
+                delay = _resolve_delay(per_email_delay_seconds, jitter, rand)
+                if delay > 0:
+                    sleep_fn(delay)
 
     if sent_uids and not keep_server_drafts:
         try:
@@ -282,6 +329,7 @@ def run_campaign_send(
     batch_size: int = 50,
     batch_delay_seconds: float = 2.0,
     per_email_delay_seconds: float = 0.0,
+    jitter: tuple[float, float] | None = None,
     max_retries: int = 2,
     max_failure_rate: float = 0.05,
     min_sample_for_breaker: int = 10,
@@ -296,6 +344,7 @@ def run_campaign_send(
     transport_factory: TransportFactory = SmtpTransport,
     draft_transport_factory: DraftTransportFactory = ImapDraftTransport,
     sleep_fn: Callable[[float], None] = time.sleep,
+    rng: random.Random | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> SendSummary:
     """Execute or resume a campaign in rate-limited batches (SMTP send or IMAP drafts)."""
@@ -303,8 +352,10 @@ def run_campaign_send(
         raise ValueError("batch_size must be >= 1.")
     if batch_delay_seconds < 0 or per_email_delay_seconds < 0:
         raise ValueError("Delays cannot be negative.")
+    _validate_jitter(jitter)
     if not (0.0 <= max_failure_rate <= 1.0):
         raise ValueError("max_failure_rate must be between 0.0 and 1.0.")
+    rand = rng or random.Random()
 
     campaign = db.get_campaign(campaign_id)
     if campaign is None:
@@ -488,8 +539,10 @@ def run_campaign_send(
                     paused_by_breaker = True
                     break
 
-                if per_email_delay_seconds > 0 and item_index < len(batch) - 1:
-                    sleep_fn(per_email_delay_seconds)
+                if (per_email_delay_seconds > 0 or jitter is not None) and item_index < len(batch) - 1:
+                    delay = _resolve_delay(per_email_delay_seconds, jitter, rand)
+                    if delay > 0:
+                        sleep_fn(delay)
 
         if (
             not paused_by_breaker
@@ -618,3 +671,108 @@ def reply_to_message(
         with transport_factory(config.smtp) as smtp_transport:
             smtp_transport.send_message(mime_msg)
     return mime_msg
+
+
+def create_followup_campaign(
+    *,
+    db: MailDatabase,
+    config: AppConfig,
+    source_campaign_id: str,
+    body: str,
+    html_body: str | None = None,
+    after_days: float = 7.0,
+    followup_campaign_id: str | None = None,
+    draft_mode: bool = True,
+    dry_run: bool = False,
+    batch_size: int = 25,
+    batch_delay_seconds: float = 0.0,
+    per_email_delay_seconds: float = 0.0,
+    jitter: tuple[float, float] | None = None,
+    max_failure_rate: float = 0.25,
+    extra_attachments: Sequence[Path | str] = (),
+    now: datetime | None = None,
+    transport_factory: TransportFactory = SmtpTransport,
+    draft_transport_factory: DraftTransportFactory = ImapDraftTransport,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    rng: random.Random | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> tuple[str, list[DeliveryRecord], SendSummary | None]:
+    """Generate follow-up drafts (or sends) for eligible prior sent deliveries of a campaign."""
+    source_camp = db.get_campaign(source_campaign_id)
+    if source_camp is None:
+        raise CampaignSendError(f"Campaign not found: {source_campaign_id}")
+    _validate_jitter(jitter)
+
+    candidates = db.get_followup_candidates(
+        source_campaign_id, after_days=after_days, now=now
+    )
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
+    target_id = followup_campaign_id or f"{source_campaign_id}-followup-{stamp}"
+
+    if not candidates:
+        return target_id, [], None
+
+    recipients: list[Recipient] = []
+    for rec in candidates:
+        orig_subj = (rec.subject or source_camp.subject_template or "").strip()
+        if orig_subj:
+            fu_subject = orig_subj if orig_subj.lower().startswith("re:") else f"Re: {orig_subj}"
+        else:
+            fu_subject = "Follow-up"
+        recipients.append(
+            Recipient(
+                email=rec.email,
+                name=rec.name,
+                consent_source=rec.consent_source,
+                opted_in_at=rec.opted_in_at,
+                subject=fu_subject,
+                body=body,
+                html_body=html_body,
+                cc=rec.cc,
+                bcc=rec.bcc,
+                attachments=rec.attachments,
+                attributes=dict(rec.attributes),
+            )
+        )
+
+    if dry_run:
+        summary = SendSummary(
+            campaign_id=target_id,
+            total_pending=len(recipients),
+            attempted=0,
+            sent=0,
+            failed=0,
+            suppressed_skipped=0,
+            paused_by_circuit_breaker=False,
+            dry_run=True,
+            draft_mode=draft_mode,
+        )
+        return target_id, candidates, summary
+
+    db.create_campaign(
+        campaign_id=target_id,
+        name=f"Follow-up: {source_camp.name}",
+        subject_template="",
+        transactional=True,
+        attachments=tuple(str(p) for p in extra_attachments),
+        followup_of=source_campaign_id,
+    )
+    db.add_recipients(target_id, recipients)
+    summary = run_campaign_send(
+        db=db,
+        config=config,
+        campaign_id=target_id,
+        batch_size=batch_size,
+        batch_delay_seconds=batch_delay_seconds,
+        per_email_delay_seconds=per_email_delay_seconds,
+        jitter=jitter,
+        max_failure_rate=max_failure_rate,
+        dry_run=False,
+        draft_mode=draft_mode,
+        transport_factory=transport_factory,
+        draft_transport_factory=draft_transport_factory,
+        sleep_fn=sleep_fn,
+        rng=rng,
+        on_progress=on_progress,
+    )
+    return target_id, candidates, summary
