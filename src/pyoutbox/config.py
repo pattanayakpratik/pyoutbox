@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Mapping
 
@@ -11,10 +12,18 @@ from dotenv import dotenv_values
 
 from pyoutbox.accounts import (
     DEFAULT_ACCOUNTS_PATH,
+    AccountProfile,
     AccountStoreError,
     get_account,
+    upsert_account,
 )
 from pyoutbox.models import AppConfig, ImapConfig, SecurityMode, SenderIdentity, SmtpConfig
+from pyoutbox.oauth import (
+    GOOGLE_TOKEN_URI,
+    OAuthTokenError,
+    is_token_expired,
+    refresh_google_access_token,
+)
 from pyoutbox.providers import detect_provider, get_provider_preset
 
 DEFAULT_DB_PATH = Path("pyoutbox.db")
@@ -38,6 +47,34 @@ def resolve_env_file(env_file: Path | None) -> Path:
     return Path(".env")
 
 
+def _ensure_fresh_oauth_profile(
+    acct: AccountProfile, *, accounts_path: Path
+) -> AccountProfile:
+    if not (acct.oauth_refresh_token and acct.oauth_client_id and acct.oauth_client_secret):
+        return acct
+    if acct.oauth_access_token and not is_token_expired(acct.oauth_token_expiry):
+        return acct
+    try:
+        new_token, new_expiry = refresh_google_access_token(
+            refresh_token=acct.oauth_refresh_token,
+            client_id=acct.oauth_client_id,
+            client_secret=acct.oauth_client_secret,
+            token_uri=acct.oauth_token_uri or GOOGLE_TOKEN_URI,
+        )
+    except OAuthTokenError as exc:
+        raise ConfigError(str(exc)) from exc
+    updated = replace(
+        acct,
+        oauth_access_token=new_token,
+        oauth_token_expiry=new_expiry,
+    )
+    try:
+        upsert_account(updated, path=accounts_path)
+    except AccountStoreError:
+        pass
+    return updated
+
+
 def _read_env_sources(
     env_file: Path | None,
     environ: Mapping[str, str] | None,
@@ -54,6 +91,7 @@ def _read_env_sources(
         except AccountStoreError as exc:
             raise ConfigError(str(exc)) from exc
         assert acct is not None
+        acct = _ensure_fresh_oauth_profile(acct, accounts_path=target_accounts)
         # Still honor PYOUTBOX_DB_PATH from .env if present
         fallback_env = resolve_env_file(env_file)
         if fallback_env.exists():
@@ -74,6 +112,9 @@ def _read_env_sources(
             except AccountStoreError as exc:
                 raise ConfigError(str(exc)) from exc
         if default_acct is not None:
+            default_acct = _ensure_fresh_oauth_profile(
+                default_acct, accounts_path=target_accounts
+            )
             fallback_env = resolve_env_file(None)
             if fallback_env.exists():
                 db_val = dotenv_values(fallback_env).get("PYOUTBOX_DB_PATH")
@@ -162,6 +203,7 @@ def load_config(
 
     username = env.get("PYOUTBOX_SMTP_USERNAME", "").strip() or from_email
     password = env.get("PYOUTBOX_SMTP_PASSWORD", "")
+    oauth_token = env.get("PYOUTBOX_OAUTH_ACCESS_TOKEN", "").strip() or None
 
     if require_smtp and not host:
         raise ConfigError("PYOUTBOX_SMTP_HOST is required for sending email.")
@@ -199,6 +241,7 @@ def load_config(
             password=password,
             security=security,
             timeout_seconds=timeout,
+            oauth_token=oauth_token,
         ),
         imap=ImapConfig(
             host=imap_host,
@@ -207,6 +250,7 @@ def load_config(
             password=imap_password,
             drafts_mailbox=imap_drafts_mailbox,
             timeout_seconds=timeout,
+            oauth_token=oauth_token,
         ),
         sender=SenderIdentity(
             from_name=from_name or from_email,
