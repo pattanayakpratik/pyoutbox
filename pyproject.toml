@@ -36,6 +36,10 @@ dependencies = [
 
 [project.optional-dependencies]
 mx = ["dnspython>=2.6.0"]
+oauth = [
+    "google-auth-oauthlib>=1.2.0",
+    "msal>=1.28.0",
+]
 dev = [
     "pytest>=8.0.0",
 ]
