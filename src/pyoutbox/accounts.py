@@ -37,6 +37,12 @@ class AccountProfile:
     drafts_mailbox: str | None = None
     unsubscribe_url: str | None = None
     unsubscribe_email: str | None = None
+    oauth_access_token: str | None = None
+    oauth_refresh_token: str | None = None
+    oauth_client_id: str | None = None
+    oauth_client_secret: str | None = None
+    oauth_token_uri: str | None = None
+    oauth_token_expiry: str | None = None
 
     def to_env_dict(self) -> dict[str, str]:
         """Convert profile fields into PYOUTBOX_* key-value pairs."""
@@ -61,6 +67,8 @@ class AccountProfile:
             data["PYOUTBOX_UNSUBSCRIBE_URL"] = self.unsubscribe_url
         if self.unsubscribe_email:
             data["PYOUTBOX_UNSUBSCRIBE_EMAIL"] = self.unsubscribe_email
+        if self.oauth_access_token:
+            data["PYOUTBOX_OAUTH_ACCESS_TOKEN"] = self.oauth_access_token
         return data
 
     def to_dict(self) -> dict[str, Any]:
@@ -79,6 +87,12 @@ class AccountProfile:
             "drafts_mailbox": self.drafts_mailbox,
             "unsubscribe_url": self.unsubscribe_url,
             "unsubscribe_email": self.unsubscribe_email,
+            "oauth_access_token": self.oauth_access_token,
+            "oauth_refresh_token": self.oauth_refresh_token,
+            "oauth_client_id": self.oauth_client_id,
+            "oauth_client_secret": self.oauth_client_secret,
+            "oauth_token_uri": self.oauth_token_uri,
+            "oauth_token_expiry": self.oauth_token_expiry,
         }
 
     @classmethod
@@ -108,6 +122,12 @@ class AccountProfile:
             drafts_mailbox=raw.get("drafts_mailbox"),
             unsubscribe_url=raw.get("unsubscribe_url"),
             unsubscribe_email=raw.get("unsubscribe_email"),
+            oauth_access_token=raw.get("oauth_access_token"),
+            oauth_refresh_token=raw.get("oauth_refresh_token"),
+            oauth_client_id=raw.get("oauth_client_id"),
+            oauth_client_secret=raw.get("oauth_client_secret"),
+            oauth_token_uri=raw.get("oauth_token_uri"),
+            oauth_token_expiry=raw.get("oauth_token_expiry"),
         )
 
 
@@ -151,6 +171,12 @@ def build_account_profile(
     reply_to: str | None = None,
     unsubscribe_url: str | None = None,
     unsubscribe_email: str | None = None,
+    oauth_access_token: str | None = None,
+    oauth_refresh_token: str | None = None,
+    oauth_client_id: str | None = None,
+    oauth_client_secret: str | None = None,
+    oauth_token_uri: str | None = None,
+    oauth_token_expiry: str | None = None,
 ) -> AccountProfile:
     """Resolve provider defaults + custom overrides into an AccountProfile."""
     resolved_provider = (provider or detect_provider(email) or "custom").lower()
@@ -193,6 +219,12 @@ def build_account_profile(
         drafts_mailbox=resolved_drafts,
         unsubscribe_url=unsubscribe_url,
         unsubscribe_email=unsubscribe_email,
+        oauth_access_token=oauth_access_token,
+        oauth_refresh_token=oauth_refresh_token,
+        oauth_client_id=oauth_client_id,
+        oauth_client_secret=oauth_client_secret,
+        oauth_token_uri=oauth_token_uri,
+        oauth_token_expiry=oauth_token_expiry,
     )
 
 
