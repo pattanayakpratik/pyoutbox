@@ -22,6 +22,7 @@ class SmtpConfig:
     password: str = ""
     security: SecurityMode = "starttls"
     timeout_seconds: float = 30.0
+    oauth_token: str | None = None
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class ImapConfig:
     password: str = ""
     drafts_mailbox: str | None = None
     timeout_seconds: float = 30.0
+    oauth_token: str | None = None
 
 
 @dataclass(frozen=True)
