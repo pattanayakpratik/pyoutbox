@@ -110,24 +110,25 @@ def build_mime_message(
     if rendered.html_body is not None:
         msg.add_alternative(rendered.html_body, subtype="html", charset="utf-8")
         if inline_images:
-            html_part = msg.get_payload()[1]
-            seen_inline: set[str] = set()
-            for raw_inline in inline_images:
-                key = str(Path(raw_inline))
-                if key in seen_inline:
-                    continue
-                seen_inline.add(key)
-                filename, maintype, subtype, data = _load_media(
-                    raw_inline, attachment_cache
-                )
-                html_part.add_related(
-                    data,
-                    maintype=maintype,
-                    subtype=subtype,
-                    cid=f"<{filename}>",
-                    filename=filename,
-                    disposition="inline",
-                )
+            html_part = msg.get_body(preferencelist=("html",))
+            if isinstance(html_part, EmailMessage):
+                seen_inline: set[str] = set()
+                for raw_inline in inline_images:
+                    key = str(Path(raw_inline))
+                    if key in seen_inline:
+                        continue
+                    seen_inline.add(key)
+                    filename, maintype, subtype, data = _load_media(
+                        raw_inline, attachment_cache
+                    )
+                    html_part.add_related(
+                        data,
+                        maintype=maintype,
+                        subtype=subtype,
+                        cid=f"<{filename}>",
+                        filename=filename,
+                        disposition="inline",
+                    )
 
     seen_paths: set[str] = set()
     for raw_path in attachments:
