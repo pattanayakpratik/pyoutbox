@@ -17,13 +17,6 @@ from pyoutbox.diagnostics import (
     run_doctor,
     sync_bounces_from_imap,
 )
-from pyoutbox.oauth import (
-    OAuthCredentials,
-    OAuthTokenError,
-    format_xoauth2_string,
-    is_token_expired,
-    refresh_google_access_token,
-)
 from pyoutbox.imap_client import (
     FullMailMessage,
     ImapClient,
@@ -40,9 +33,16 @@ from pyoutbox.models import (
     ImapConfig,
     ImportReport,
     Recipient,
-    SendSummary,
     SenderIdentity,
+    SendSummary,
     SmtpConfig,
+)
+from pyoutbox.oauth import (
+    OAuthCredentials,
+    OAuthTokenError,
+    format_xoauth2_string,
+    is_token_expired,
+    refresh_google_access_token,
 )
 from pyoutbox.recipients import export_recipients, load_recipients
 from pyoutbox.sender import (
@@ -58,7 +58,7 @@ from pyoutbox.sender import (
 from pyoutbox.single_mail import ParsedSingleMail, SingleMailParseError, load_single_mail_file
 from pyoutbox.smtp_client import SmtpDeliveryError, SmtpTransport, build_mime_message
 
-__version__ = "0.1.4"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
