@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Environment, StrictUndefined, TemplateError as JinjaTemplateError
+from jinja2 import Environment, StrictUndefined
+from jinja2 import TemplateError as JinjaTemplateError
 
 from pyoutbox.models import Recipient, SenderIdentity
 
