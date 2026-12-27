@@ -158,14 +158,14 @@ def extract_bounced_emails(
             subparts = part.get_payload()
             if isinstance(subparts, list):
                 for sub in subparts:
-                    raw_sub = sub.as_string()
+                    raw_sub = sub if isinstance(sub, str) else sub.as_string()
                     for match in _DSN_RECIPIENT_RE.finditer(raw_sub):
                         _record(match.group(1))
-            elif payload is not None:
+            elif isinstance(payload, bytes):
                 text = payload.decode("utf-8", errors="replace")
                 for match in _DSN_RECIPIENT_RE.finditer(text):
                     _record(match.group(1))
-        elif ctype == "text/plain" and payload is not None:
+        elif ctype == "text/plain" and isinstance(payload, bytes):
             charset = part.get_content_charset() or "utf-8"
             text_chunks.append(payload.decode(charset, errors="replace"))
 
