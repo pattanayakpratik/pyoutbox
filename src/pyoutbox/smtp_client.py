@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import mimetypes
 import smtplib
 import ssl
@@ -12,6 +13,7 @@ from types import TracebackType
 from typing import Protocol, Sequence
 
 from pyoutbox.models import Recipient, SenderIdentity, SmtpConfig
+from pyoutbox.oauth import OAuthTokenError, format_xoauth2_string
 from pyoutbox.templates import RenderedMessage
 
 
@@ -108,24 +110,25 @@ def build_mime_message(
     if rendered.html_body is not None:
         msg.add_alternative(rendered.html_body, subtype="html", charset="utf-8")
         if inline_images:
-            html_part = msg.get_payload()[1]
-            seen_inline: set[str] = set()
-            for raw_inline in inline_images:
-                key = str(Path(raw_inline))
-                if key in seen_inline:
-                    continue
-                seen_inline.add(key)
-                filename, maintype, subtype, data = _load_media(
-                    raw_inline, attachment_cache
-                )
-                html_part.add_related(
-                    data,
-                    maintype=maintype,
-                    subtype=subtype,
-                    cid=f"<{filename}>",
-                    filename=filename,
-                    disposition="inline",
-                )
+            html_part = msg.get_body(preferencelist=("html",))
+            if isinstance(html_part, EmailMessage):
+                seen_inline: set[str] = set()
+                for raw_inline in inline_images:
+                    key = str(Path(raw_inline))
+                    if key in seen_inline:
+                        continue
+                    seen_inline.add(key)
+                    filename, maintype, subtype, data = _load_media(
+                        raw_inline, attachment_cache
+                    )
+                    html_part.add_related(
+                        data,
+                        maintype=maintype,
+                        subtype=subtype,
+                        cid=f"<{filename}>",
+                        filename=filename,
+                        disposition="inline",
+                    )
 
     seen_paths: set[str] = set()
     for raw_path in attachments:
@@ -192,9 +195,22 @@ class SmtpTransport:
                     client.starttls(context=tls_context)
                     client.ehlo()
 
-            if self.config.username:
+            if self.config.oauth_token:
+                auth_bytes = format_xoauth2_string(self.config.username, self.config.oauth_token)
+                encoded = base64.b64encode(auth_bytes).decode("ascii")
+                code, resp = client.docmd("AUTH", f"XOAUTH2 {encoded}")
+                if code != 235:
+                    raise smtplib.SMTPAuthenticationError(code, resp)
+            elif self.config.username:
                 client.login(self.config.username, self.config.password)
             self._client = client
+        except OAuthTokenError as exc:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            raise SmtpDeliveryError(str(exc), transient=False) from exc
         except smtplib.SMTPAuthenticationError as exc:
             if client is not None:
                 try:

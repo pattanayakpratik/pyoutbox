@@ -491,7 +491,9 @@ def test_reply_to_message_threading_reply_all_and_draft_mode(tmp_path: Path) -> 
 
 def test_jitter_parsing_and_randomized_delays(tmp_path: Path) -> None:
     import random
+
     import pytest
+
     from pyoutbox.sender import parse_jitter, send_server_drafts
 
     assert parse_jitter(None) is None
@@ -553,6 +555,7 @@ def test_jitter_parsing_and_randomized_delays(tmp_path: Path) -> None:
 
 def test_create_followup_campaign_drafts_and_deduplicates(tmp_path: Path) -> None:
     from datetime import datetime, timedelta, timezone
+
     from pyoutbox.sender import create_followup_campaign
 
     cfg = _config(tmp_path)

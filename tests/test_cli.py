@@ -568,6 +568,7 @@ def test_python_module_entrypoint_and_public_api() -> None:
 
 def test_cli_inbox_commands(tmp_path: Path, monkeypatch) -> None:
     from email.message import EmailMessage
+
     from pyoutbox.imap_client import FullMailMessage, MailAttachment, MailFolder, MailSummary
 
     env_path = tmp_path / ".env"
@@ -821,6 +822,7 @@ def test_cli_drafts_show_and_delete(tmp_path: Path, monkeypatch) -> None:
 
 def test_cli_skip_previously_sent_jitter_and_followup(tmp_path: Path, monkeypatch) -> None:
     from datetime import datetime, timedelta, timezone
+
     from pyoutbox.db import MailDatabase
     from pyoutbox.models import Recipient
 

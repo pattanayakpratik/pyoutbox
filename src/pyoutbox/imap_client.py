@@ -15,6 +15,7 @@ from types import TracebackType
 from typing import Sequence
 
 from pyoutbox.models import ImapConfig
+from pyoutbox.oauth import OAuthTokenError, format_xoauth2_string
 from pyoutbox.smtp_client import SmtpDeliveryError
 from pyoutbox.templates import html_to_plain_text
 
@@ -125,7 +126,7 @@ def _extract_bodies_and_attachments(
         filename = part.get_filename()
         ctype = part.get_content_type()
         payload = part.get_payload(decode=True)
-        if payload is None:
+        if not isinstance(payload, bytes):
             continue
 
         if disposition == "attachment" or (filename and disposition != "inline"):
@@ -228,14 +229,17 @@ class ImapDraftTransport:
                 self.config.port,
                 timeout=self.config.timeout_seconds,
             )
-            if self.config.username:
+            if self.config.oauth_token:
+                auth_bytes = format_xoauth2_string(self.config.username, self.config.oauth_token)
+                client.authenticate("XOAUTH2", lambda _: auth_bytes)
+            elif self.config.username:
                 client.login(self.config.username, self.config.password)
 
             if not self._drafts_mailbox:
                 typ, entries = client.list()
                 if typ == "OK" and entries:
                     self._drafts_mailbox = parse_drafts_mailbox(
-                        [e for e in entries if e is not None],
+                        [e for e in entries if isinstance(e, (bytes, str))],
                         host=self.config.host,
                     )
                 else:
@@ -245,6 +249,13 @@ class ImapDraftTransport:
                         else "Drafts"
                     )
             self._client = client
+        except OAuthTokenError as exc:
+            if client is not None:
+                try:
+                    client.logout()
+                except Exception:
+                    pass
+            raise SmtpDeliveryError(str(exc), transient=False) from exc
         except imaplib.IMAP4.error as exc:
             if client is not None:
                 try:
@@ -380,7 +391,7 @@ class ImapDraftTransport:
         typ, _ = self._client.select(mailbox, readonly=readonly)
         if typ != "OK":
             return []
-        typ, data = self._client.uid("search", None, "ALL")
+        typ, data = self._client.uid("search", None, "ALL")  # type: ignore[arg-type]
         if typ != "OK" or not data or not data[0]:
             return []
         return [u for u in data[0].decode("ascii", errors="ignore").split() if u]
@@ -492,7 +503,7 @@ class ImapDraftTransport:
         typ, entries = self._client.list()
         if typ != "OK" or not entries:
             return []
-        return parse_list_folders(entries)
+        return parse_list_folders([e for e in entries if isinstance(e, (bytes, str))])
 
     def list_messages(
         self,
@@ -528,7 +539,7 @@ class ImapDraftTransport:
                 post_filters.append((field_name, cleaned.lower()))
 
         search_args = criteria if criteria else ["ALL"]
-        typ, data = self._client.uid("search", None, *search_args)
+        typ, data = self._client.uid("search", None, *search_args)  # type: ignore[arg-type]
         if typ != "OK" or not data or not data[0]:
             return []
 
@@ -655,6 +666,79 @@ class ImapDraftTransport:
         op = "+FLAGS" if seen else "-FLAGS"
         typ, _ = self._client.uid("store", uid.strip(), op, "(\\Seen)")
         return typ == "OK"
+
+    def verify_access(self) -> tuple[bool, bool, str]:
+        """Verify read-only access to INBOX and the resolved Drafts mailbox."""
+        if self._client is None:
+            self.connect()
+        assert self._client is not None
+        inbox_ok = self._select_folder("INBOX", readonly=True)
+        drafts_name = self._drafts_mailbox or ""
+        drafts_ok = self._select_folder(drafts_name, readonly=True) if drafts_name else False
+        return inbox_ok, drafts_ok, drafts_name
+
+    def fetch_bounce_messages(
+        self, *, folder: str = "INBOX", limit: int = 100
+    ) -> tuple[int, list[bytes]]:
+        """Scan recent messages safely via BODY.PEEK[] and return raw bytes of bounce notices."""
+        if not self._select_folder(folder, readonly=True):
+            raise SmtpDeliveryError(f"Mailbox folder not found or inaccessible: {folder!r}")
+        assert self._client is not None
+        typ, data = self._client.uid("search", None, "ALL")  # type: ignore[arg-type]
+        if typ != "OK" or not data or not data[0]:
+            return 0, []
+        uids = [u for u in data[0].decode("ascii", errors="ignore").split() if u]
+        if not uids:
+            return 0, []
+        selected = uids[-limit:] if limit > 0 else uids
+        typ, fetched = self._client.uid(
+            "fetch",
+            ",".join(selected),
+            "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT CONTENT-TYPE)])",
+        )
+        if typ != "OK" or not fetched:
+            return len(selected), []
+
+        bounce_markers = (
+            "mailer-daemon",
+            "postmaster",
+            "delivery-status",
+            "undeliver",
+            "delivery status notification",
+            "returned mail",
+            "mail delivery failed",
+            "delivery incomplete",
+            "address not found",
+        )
+        candidate_uids: list[str] = []
+        for item in fetched:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            meta = item[0].decode("ascii", errors="ignore")
+            uid_match = _UID_RE.search(meta)
+            if not uid_match:
+                continue
+            hdr = email.message_from_bytes(item[1], policy=email.policy.default)
+            haystack = " ".join(
+                [
+                    str(hdr.get("From") or ""),
+                    str(hdr.get("Subject") or ""),
+                    str(hdr.get("Content-Type") or ""),
+                ]
+            ).lower()
+            if any(marker in haystack for marker in bounce_markers):
+                candidate_uids.append(uid_match.group(1))
+
+        raw_bounces: list[bytes] = []
+        for b_uid in candidate_uids:
+            b_typ, b_fetched = self._client.uid("fetch", b_uid, "(BODY.PEEK[])")
+            if b_typ != "OK" or not b_fetched:
+                continue
+            for item in b_fetched:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    raw_bounces.append(item[1])
+                    break
+        return len(selected), raw_bounces
 
     @staticmethod
     def save_attachments(message: FullMailMessage, dest_dir: Path) -> list[Path]:

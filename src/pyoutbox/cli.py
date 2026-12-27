@@ -26,6 +26,7 @@ from pyoutbox.accounts import (
 )
 from pyoutbox.config import ConfigError, load_config, resolve_env_file
 from pyoutbox.db import MailDatabase
+from pyoutbox.diagnostics import run_doctor, sync_bounces_from_imap
 from pyoutbox.imap_client import ImapDraftTransport
 from pyoutbox.models import (
     AppConfig,
@@ -35,6 +36,7 @@ from pyoutbox.models import (
     SendSummary,
     SuppressionReason,
 )
+from pyoutbox.oauth import OAuthTokenError, run_google_oauth_flow
 from pyoutbox.recipients import (
     RecipientImportError,
     export_recipients,
@@ -1268,13 +1270,13 @@ def status(
         console.print(table)
         return
 
-    camp = db.get_campaign(campaign)
-    if camp is None:
+    selected_camp = db.get_campaign(campaign)
+    if selected_camp is None:
         err_console.print(f"[red]Campaign not found:[/red] {campaign}")
         raise typer.Exit(code=1)
 
     stats = db.get_campaign_stats(campaign)
-    table = Table(title=f"Campaign Status: {camp.id} ({camp.status})")
+    table = Table(title=f"Campaign Status: {selected_camp.id} ({selected_camp.status})")
     table.add_column("Metric", style="bold")
     table.add_column("Count", justify="right")
     table.add_row("Total queued", str(stats["total"]))
@@ -1294,6 +1296,43 @@ def status(
         for rec in failures:
             fail_table.add_row(rec.email, str(rec.attempts), rec.last_error or "")
         console.print(fail_table)
+
+
+@suppress_app.command("sync-bounces")
+def suppress_sync_bounces(
+    folder: str = typer.Option("INBOX", "--folder", "-f", help="IMAP folder to scan for bounces."),
+    limit: int = typer.Option(100, "--limit", "-n", help="Maximum recent messages to scan."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Report detected bounce addresses without saving to DB."
+    ),
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+) -> None:
+    """Scan INBOX (or another folder) via IMAP for DSN/bounce notices and suppress them."""
+    config = _load_app_config(
+        env_file=env_file, db_path=db_path, profile=profile, require_imap=True
+    )
+    db = _open_db(config)
+    try:
+        scanned, bounced = sync_bounces_from_imap(
+            db, config, folder=folder, limit=limit, dry_run=dry_run
+        )
+    except Exception as exc:
+        err_console.print(f"[red]Bounce sync failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not bounced:
+        console.print(f"[green]Scanned {scanned} message(s) in {folder}: no bounces detected.[/green]")
+        return
+
+    action = "Would suppress" if dry_run else "Suppressed"
+    console.print(
+        f"[cyan]Scanned {scanned} message(s) in {folder}.[/cyan] "
+        f"{action} {len(bounced)} bounced address(es):"
+    )
+    for addr in bounced:
+        console.print(f"  - {addr}")
 
 
 @suppress_app.command("add")
@@ -1793,6 +1832,133 @@ def account_use(
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1) from exc
     console.print(f"[green]Active default account set to[/green] {name}")
+
+
+def _execute_doctor(
+    *,
+    profile: Optional[str],
+    env_file: Optional[Path],
+    db_path: Optional[Path],
+    skip_smtp: bool,
+    skip_imap: bool,
+) -> None:
+    config = _load_app_config(env_file=env_file, db_path=db_path, profile=profile)
+    results = run_doctor(config, check_smtp=not skip_smtp, check_imap=not skip_imap)
+
+    table = Table(title="PyOutbox Diagnostics")
+    table.add_column("Check", style="cyan")
+    table.add_column("Status")
+    table.add_column("Details")
+    all_ok = True
+    for item in results:
+        status_label = "[green]PASS[/green]" if item.passed else "[red]FAIL[/red]"
+        if not item.passed:
+            all_ok = False
+        table.add_row(item.name, status_label, item.detail)
+    console.print(table)
+    if not all_ok:
+        raise typer.Exit(code=1)
+
+
+@app.command("doctor")
+def doctor(
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+    skip_smtp: bool = typer.Option(False, "--skip-smtp", help="Skip SMTP TLS/auth check."),
+    skip_imap: bool = typer.Option(False, "--skip-imap", help="Skip IMAP folder/auth check."),
+) -> None:
+    """Verify config, SMTP TLS/auth, and IMAP INBOX/Drafts access (never prints secrets)."""
+    _execute_doctor(
+        profile=profile,
+        env_file=env_file,
+        db_path=db_path,
+        skip_smtp=skip_smtp,
+        skip_imap=skip_imap,
+    )
+
+
+@account_app.command("test")
+def account_test(
+    profile: Optional[str] = typer.Option(None, "--profile", "-p", help="Saved account profile."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
+    skip_smtp: bool = typer.Option(False, "--skip-smtp", help="Skip SMTP TLS/auth check."),
+    skip_imap: bool = typer.Option(False, "--skip-imap", help="Skip IMAP folder/auth check."),
+) -> None:
+    """Alias for 'pyoutbox doctor' to test a saved account profile."""
+    _execute_doctor(
+        profile=profile,
+        env_file=env_file,
+        db_path=db_path,
+        skip_smtp=skip_smtp,
+        skip_imap=skip_imap,
+    )
+
+
+@account_app.command("login-google")
+def account_login_google(
+    client_secrets: Path = typer.Option(
+        ..., "--client-secrets", help="Path to Google OAuth client_secret.json file."
+    ),
+    email: Optional[str] = typer.Option(
+        None, "--email", "-e", help="Gmail address for this OAuth profile."
+    ),
+    name: str = typer.Option(
+        "gmail-oauth", "--name", "-n", help="Profile name to save in accounts.json."
+    ),
+    from_name: Optional[str] = typer.Option(
+        None, "--from-name", help="Display name for outgoing emails."
+    ),
+    set_default: bool = typer.Option(
+        True, "--default/--no-default", help="Set this OAuth profile as the active default."
+    ),
+    no_browser: bool = typer.Option(
+        False, "--no-browser", help="Print the login link without opening a browser window."
+    ),
+    print_token: bool = typer.Option(
+        False,
+        "--print-token",
+        help="Print the obtained access token to stdout (disabled by default for safety).",
+    ),
+) -> None:
+    """Sign in via Google browser link and save an auto-refreshing OAuth2 account profile."""
+    try:
+        creds = run_google_oauth_flow(client_secrets, open_browser=not no_browser)
+    except OAuthTokenError as exc:
+        err_console.print(f"[red]OAuth2 login failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    resolved_email = (email or "").strip() or typer.prompt("Gmail address for this account").strip()
+    profile = build_account_profile(
+        name=name,
+        email=resolved_email,
+        password="",
+        provider="gmail",
+        from_name=from_name,
+        oauth_access_token=creds.access_token,
+        oauth_refresh_token=creds.refresh_token,
+        oauth_client_id=creds.client_id,
+        oauth_client_secret=creds.client_secret,
+        oauth_token_uri=creds.token_uri,
+        oauth_token_expiry=creds.expiry,
+    )
+    upsert_account(profile, set_default=set_default)
+
+    console.print(
+        f"[green]Signed in and saved OAuth2 profile[/green] '{profile.name}' "
+        f"({profile.email}){' [default]' if set_default else ''}."
+    )
+    if creds.refresh_token:
+        console.print(
+            "[dim]Refresh token saved locally (0600 permissions) — tokens auto-refresh silently.[/dim]"
+        )
+    else:
+        console.print(
+            "[yellow]Note:[/yellow] Google did not return a refresh token; re-run login when the access token expires."
+        )
+    if print_token:
+        console.print(creds.access_token)
 
 
 @account_app.command("remove")

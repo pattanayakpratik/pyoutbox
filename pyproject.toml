@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyoutbox"
-version = "0.1.4"
+version = "0.2.0"
 description = "Fast, multi-provider Python CLI and library for single & bulk emails, attachments, and IMAP drafts."
 readme = "README.md"
 license = "MIT"
@@ -36,8 +36,14 @@ dependencies = [
 
 [project.optional-dependencies]
 mx = ["dnspython>=2.6.0"]
+oauth = [
+    "google-auth-oauthlib>=1.2.0",
+    "msal>=1.28.0",
+]
 dev = [
     "pytest>=8.0.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
 ]
 publish = [
     "build>=1.2.0",
@@ -59,3 +65,17 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+check_untyped_defs = true
+ignore_missing_imports = true
+warn_unused_ignores = false

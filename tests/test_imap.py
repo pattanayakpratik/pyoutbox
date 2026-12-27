@@ -9,7 +9,6 @@ from unittest.mock import MagicMock
 from pyoutbox.imap_client import (
     ImapDraftTransport,
     parse_drafts_mailbox,
-    parse_list_folders,
 )
 from pyoutbox.models import ImapConfig
 
