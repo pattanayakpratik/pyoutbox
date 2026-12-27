@@ -16,6 +16,7 @@ from pyoutbox.db import MailDatabase
 from pyoutbox.imap_client import ImapDraftTransport
 from pyoutbox.models import (
     AppConfig,
+    CampaignStatus,
     DeliveryRecord,
     ImapConfig,
     Recipient,
@@ -565,7 +566,7 @@ def run_campaign_send(
             db.update_campaign_status(campaign_id, "paused")
         else:
             stats = db.get_campaign_stats(campaign_id)
-            next_status = (
+            next_status: CampaignStatus = (
                 "completed"
                 if stats["pending"] == 0 and (draft_mode or stats["drafted"] == 0)
                 else "paused"
