@@ -293,6 +293,7 @@ def test_cli_doctor_account_test_sync_bounces_and_login_google(tmp_path: Path, m
 
 def test_oauth_token_expiry_refresh_and_login_save(tmp_path: Path, monkeypatch) -> None:
     from datetime import datetime, timedelta, timezone
+
     from pyoutbox.accounts import build_account_profile, get_account, upsert_account
     from pyoutbox.config import load_config
     from pyoutbox.oauth import (
