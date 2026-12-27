@@ -28,7 +28,6 @@ from pyoutbox.config import ConfigError, load_config, resolve_env_file
 from pyoutbox.db import MailDatabase
 from pyoutbox.diagnostics import run_doctor, sync_bounces_from_imap
 from pyoutbox.imap_client import ImapDraftTransport
-from pyoutbox.oauth import OAuthTokenError, run_google_oauth_flow
 from pyoutbox.models import (
     AppConfig,
     ImportReport,
@@ -37,6 +36,7 @@ from pyoutbox.models import (
     SendSummary,
     SuppressionReason,
 )
+from pyoutbox.oauth import OAuthTokenError, run_google_oauth_flow
 from pyoutbox.recipients import (
     RecipientImportError,
     export_recipients,
@@ -1270,13 +1270,13 @@ def status(
         console.print(table)
         return
 
-    camp = db.get_campaign(campaign)
-    if camp is None:
+    selected_camp = db.get_campaign(campaign)
+    if selected_camp is None:
         err_console.print(f"[red]Campaign not found:[/red] {campaign}")
         raise typer.Exit(code=1)
 
     stats = db.get_campaign_stats(campaign)
-    table = Table(title=f"Campaign Status: {camp.id} ({camp.status})")
+    table = Table(title=f"Campaign Status: {selected_camp.id} ({selected_camp.status})")
     table.add_column("Metric", style="bold")
     table.add_column("Count", justify="right")
     table.add_row("Total queued", str(stats["total"]))
