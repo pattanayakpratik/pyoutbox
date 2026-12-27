@@ -126,7 +126,7 @@ def _extract_bodies_and_attachments(
         filename = part.get_filename()
         ctype = part.get_content_type()
         payload = part.get_payload(decode=True)
-        if payload is None:
+        if not isinstance(payload, bytes):
             continue
 
         if disposition == "attachment" or (filename and disposition != "inline"):
@@ -239,7 +239,7 @@ class ImapDraftTransport:
                 typ, entries = client.list()
                 if typ == "OK" and entries:
                     self._drafts_mailbox = parse_drafts_mailbox(
-                        [e for e in entries if e is not None],
+                        [e for e in entries if isinstance(e, (bytes, str))],
                         host=self.config.host,
                     )
                 else:
@@ -318,13 +318,6 @@ class ImapDraftTransport:
             raise SmtpDeliveryError(
                 f"Transient IMAP transport error: {exc}", transient=True
             ) from exc
-        except OAuthTokenError as exc:
-            if client is not None:
-                try:
-                    client.logout()
-                except Exception:
-                    pass
-            raise SmtpDeliveryError(str(exc), transient=False) from exc
         except imaplib.IMAP4.error as exc:
             raise SmtpDeliveryError(f"IMAP error: {exc}", transient=False) from exc
 
@@ -398,7 +391,7 @@ class ImapDraftTransport:
         typ, _ = self._client.select(mailbox, readonly=readonly)
         if typ != "OK":
             return []
-        typ, data = self._client.uid("search", None, "ALL")
+        typ, data = self._client.uid("search", None, "ALL")  # type: ignore[arg-type]
         if typ != "OK" or not data or not data[0]:
             return []
         return [u for u in data[0].decode("ascii", errors="ignore").split() if u]
@@ -510,7 +503,7 @@ class ImapDraftTransport:
         typ, entries = self._client.list()
         if typ != "OK" or not entries:
             return []
-        return parse_list_folders(entries)
+        return parse_list_folders([e for e in entries if isinstance(e, (bytes, str))])
 
     def list_messages(
         self,
@@ -546,7 +539,7 @@ class ImapDraftTransport:
                 post_filters.append((field_name, cleaned.lower()))
 
         search_args = criteria if criteria else ["ALL"]
-        typ, data = self._client.uid("search", None, *search_args)
+        typ, data = self._client.uid("search", None, *search_args)  # type: ignore[arg-type]
         if typ != "OK" or not data or not data[0]:
             return []
 
@@ -691,7 +684,7 @@ class ImapDraftTransport:
         if not self._select_folder(folder, readonly=True):
             raise SmtpDeliveryError(f"Mailbox folder not found or inaccessible: {folder!r}")
         assert self._client is not None
-        typ, data = self._client.uid("search", None, "ALL")
+        typ, data = self._client.uid("search", None, "ALL")  # type: ignore[arg-type]
         if typ != "OK" or not data or not data[0]:
             return 0, []
         uids = [u for u in data[0].decode("ascii", errors="ignore").split() if u]
