@@ -8,10 +8,11 @@
 pip install pyoutbox
 ```
 
-Optional DNS/MX domain verification support:
+Optional DNS/MX domain verification and browser OAuth2 support:
 
 ```bash
 pip install "pyoutbox[mx]"
+pip install "pyoutbox[oauth]"
 ```
 
 ## Key Features
@@ -21,6 +22,7 @@ pip install "pyoutbox[mx]"
 - **Tailored Bulk CSV & JSON Campaigns**: Read `email` / `mail id`, `Subject`, `body`, `html_body`, `cc`, `bcc`, `attachment`, and `inline` columns with automatic deduplication, validation, and shared attachments (`--attach`).
 - **Single-Email Sending From Any Format**: Send or save drafts from `.txt`, `.md`, `.html`, `.json`, `.eml`, or inline CLI flags (`--to`, `--cc`, `--bcc`, `--subject`, `--body`).
 - **Server Drafts Workflow (IMAP)**: Create drafts (`drafts-csv`), list **any** existing drafts in your mailbox (`drafts list`), inspect headers/body/attachments (`drafts show`), send from the terminal (`drafts send`, `send-drafts`), and delete unwanted drafts (`drafts delete`).
+- **Outreach Automation & Diagnostics**: Cross-campaign duplicate guard (`--skip-previously-sent`), follow-up draft generator (`pyoutbox follow-up`), randomized send pacing (`--jitter MIN-MAX`), account health checks (`pyoutbox doctor`), and IMAP bounce syncing (`suppress sync-bounces`).
 - **Fast & Reliable**: Persistent batch SMTP connections, cached attachment reads, `--fast` mode, live progress bar, SQLite delivery tracking, suppression lists, and a failure-rate circuit breaker.
 
 ## Quick Start
@@ -113,14 +115,27 @@ pyoutbox drafts delete --uid 101 --yes
 pyoutbox drafts delete --all
 ```
 
-### 6. Reusable Jinja2 Campaigns & Suppression Lists
+### 6. Reusable Jinja2 Campaigns, Follow-Ups & Suppression Lists
 
 ```bash
-pyoutbox import-list subscribers.csv --campaign dec-update --subject "Update for {{ name or 'Subscriber' }}" --html template.html --text template.txt
+pyoutbox import-list subscribers.csv --campaign dec-update --skip-previously-sent --subject "Update for {{ name or 'Subscriber' }}" --html template.html --text template.txt
 pyoutbox preview --campaign dec-update
-pyoutbox send --campaign dec-update --batch-size 50 --batch-delay 1
+pyoutbox send --campaign dec-update --batch-size 50 --jitter 0.5-2.0
+pyoutbox follow-up --campaign dec-update --after-days 7 --body "Following up on my earlier note, {{ name or 'there' }}."
 pyoutbox status --campaign dec-update
 pyoutbox suppress add bounced@example.com --reason bounced
+pyoutbox suppress sync-bounces --limit 100
+```
+
+### 7. Diagnostics & Optional Browser OAuth2
+
+```bash
+# Verify config, SMTP TLS/auth, and IMAP INBOX/Drafts access (never prints secrets)
+pyoutbox doctor
+pyoutbox account test --profile work
+
+# Optional: Gmail browser-link OAuth2 login (auto-refreshes tokens silently)
+pyoutbox account login-google --client-secrets client_secret.json --email you@gmail.com --name gmail-oauth
 ```
 
 ## Using as a Python Module
@@ -164,5 +179,7 @@ git clone https://github.com/pattanayakpratik/pyoutbox.git
 cd pyoutbox
 python -m venv .venv
 pip install -e ".[dev]"
+ruff check src tests
+mypy src
 pytest
 ```
